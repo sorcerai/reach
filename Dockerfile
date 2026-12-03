@@ -114,6 +114,9 @@ RUN chown -R sandbox:sandbox /home/sandbox
 USER sandbox
 WORKDIR /home/sandbox
 
+# Allow Docker port-forwarded host checks (e.g. -p 127.0.0.1:8400:8400) to reach /health inside the container.
+ENV REACH_SUPERVISOR_HOST=0.0.0.0
+
 EXPOSE 5900 6080 8400
 
 ENTRYPOINT ["reach-supervisor"]
