@@ -94,7 +94,8 @@ impl ProfileMount {
     /// `/home/sandbox/.config/google-chrome-profiles/<name>` in the
     /// container so the path is stable across sandboxes.
     pub fn container_path_for(name: &str) -> String {
-        format!("/home/sandbox/.config/google-chrome-profiles/{name}")
+        let safe_name = crate::profile::normalize_profile_name(name);
+        format!("/home/sandbox/.config/google-chrome-profiles/{safe_name}")
     }
 
     /// Host path used for a profile of the given `name`, rooted at
@@ -1534,6 +1535,24 @@ mod tests {
             ProfileMount::container_path_for("personal"),
             "/home/sandbox/.config/google-chrome-profiles/personal"
         );
+        assert_eq!(
+            ProfileMount::container_path_for("default"),
+            "/home/sandbox/.config/google-chrome-profiles/default"
+        );
+        assert_eq!(
+            ProfileMount::container_path_for("screen-0"),
+            "/home/sandbox/.config/google-chrome-profiles/screen-0"
+        );
+        // Traversal and shell metacharacters are sanitized
+        let evil = ProfileMount::container_path_for("../../etc/passwd'; rm -rf /");
+        assert!(evil.starts_with("/home/sandbox/.config/google-chrome-profiles/"));
+        let leaf = evil
+            .strip_prefix("/home/sandbox/.config/google-chrome-profiles/")
+            .unwrap();
+        assert!(!leaf.contains('/'));
+        assert!(!leaf.contains(';'));
+        assert!(!leaf.contains('\''));
+        assert!(!leaf.contains(' '));
         let base = std::path::Path::new("/tmp/reach/profiles");
         let host = ProfileMount::host_path_for(base, "personal");
         assert_eq!(

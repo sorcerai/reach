@@ -51,6 +51,29 @@ pub struct AppState {
     pub cookie_jars: Arc<reach_cli::profile::CookieJarService>,
 }
 
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let stripped = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    matches!(
+        stripped.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "::1" | "localhost"
+    )
+}
+
+pub fn validate_bind_auth(host: &str, auth_token: Option<&str>) -> anyhow::Result<()> {
+    let has_token = auth_token.is_some_and(|t| !t.trim().is_empty());
+    if !has_token && !is_loopback_host(host) {
+        anyhow::bail!(
+            "refusing to bind to non-loopback host '{host}' without authentication; \
+             pass --auth-token or set REACH_AUTH_TOKEN"
+        );
+    }
+    Ok(())
+}
+
 impl AppState {
     pub fn is_allowed_host(&self, host_header: &str) -> bool {
         let host_candidate = extract_host(host_header);
@@ -59,17 +82,16 @@ impl AppState {
         }
 
         let candidate_lower = host_candidate.to_ascii_lowercase();
+        let bind = extract_host(&self.bind_host).to_ascii_lowercase();
 
-        // 1. Always allow loopback
-        if candidate_lower == "localhost"
-            || candidate_lower == "127.0.0.1"
-            || candidate_lower == "::1"
+        // 1. Only auto-allow loopback Host headers when bound to a loopback address
+        if is_loopback_host(&bind)
+            && matches!(candidate_lower.as_str(), "localhost" | "127.0.0.1" | "::1")
         {
             return true;
         }
 
-        // 2. Allow configured bind host
-        let bind = extract_host(&self.bind_host).to_ascii_lowercase();
+        // 2. Allow configured bind host (when non-wildcard)
         if !bind.is_empty() && bind != "0.0.0.0" && bind != "::" && candidate_lower == bind {
             return true;
         }
@@ -92,6 +114,8 @@ pub fn extract_host(host_header: &str) -> &str {
         } else {
             host
         }
+    } else if host.matches(':').count() > 1 {
+        host
     } else {
         host.split(':').next().unwrap_or(host)
     }
@@ -139,6 +163,12 @@ pub fn build_app(state: Arc<AppState>) -> Router {
 pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     let port = args.port;
     let host = args.host.clone();
+    let auth_token = args
+        .auth_token
+        .or_else(|| std::env::var("REACH_AUTH_TOKEN").ok())
+        .filter(|t| !t.trim().is_empty());
+
+    validate_bind_auth(&host, auth_token.as_deref())?;
 
     let cfg = ReachConfig::load();
     let public_host = args
@@ -154,10 +184,6 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         Err(_) => 1,
     };
     let agent = AgentState::new(screens_count);
-    let auth_token = args
-        .auth_token
-        .or_else(|| std::env::var("REACH_AUTH_TOKEN").ok())
-        .filter(|t| !t.trim().is_empty());
 
     let profile_broker = Arc::new(reach_cli::profile::ProfileBroker::default_broker());
     let cookie_jars = Arc::new(reach_cli::profile::CookieJarService::default_service());
@@ -583,13 +609,29 @@ async fn agent_release_handler(
             "released": true,
         }))),
         Err(e) => {
-            let status = match e {
-                reach_cli::agent::LeaseError::InvalidToken { .. } => StatusCode::FORBIDDEN,
-                reach_cli::agent::LeaseError::NotOwner { .. } => StatusCode::FORBIDDEN,
-                reach_cli::agent::LeaseError::NotFound(_) => StatusCode::NOT_FOUND,
-                _ => StatusCode::BAD_REQUEST,
+            let (status, body) = match e {
+                reach_cli::agent::LeaseError::InvalidToken { .. }
+                | reach_cli::agent::LeaseError::NotOwner { .. } => (
+                    StatusCode::FORBIDDEN,
+                    serde_json::json!({ "error": e.to_string() }),
+                ),
+                reach_cli::agent::LeaseError::NotFound(_) => (
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({ "error": e.to_string() }),
+                ),
+                reach_cli::agent::LeaseError::TakeoverActive { .. } => (
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "error": "cannot_eject_human",
+                        "message": e.to_string()
+                    }),
+                ),
+                _ => (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": e.to_string() }),
+                ),
             };
-            Err((status, Json(serde_json::json!({ "error": e.to_string() }))))
+            Err((status, Json(body)))
         }
     }
 }
@@ -1097,6 +1139,8 @@ mod tests {
         assert_eq!(extract_host("localhost:4200"), "localhost");
         assert_eq!(extract_host("127.0.0.1:4200"), "127.0.0.1");
         assert_eq!(extract_host("[::1]:4200"), "::1");
+        assert_eq!(extract_host("::1"), "::1");
+        assert_eq!(extract_host("::"), "::");
         assert_eq!(extract_host("myhost.com"), "myhost.com");
         assert_eq!(normalize_host_target("http://127.0.0.1:6080"), "127.0.0.1");
         assert_eq!(
@@ -1104,6 +1148,34 @@ mod tests {
             "reach.local"
         );
         assert_eq!(normalize_host_target("reach.internal"), "reach.internal");
+    }
+
+    #[test]
+    fn test_validate_bind_auth() {
+        for loopback in ["127.0.0.1", "::1", "[::1]", "localhost", "LOCALHOST"] {
+            assert!(
+                validate_bind_auth(loopback, None).is_ok(),
+                "loopback {loopback} should not require auth token"
+            );
+        }
+
+        for non_loopback in ["0.0.0.0", "::", "192.168.1.10", "reach.internal", ""] {
+            assert!(
+                validate_bind_auth(non_loopback, None).is_err(),
+                "non-loopback {non_loopback} without token must fail"
+            );
+            assert!(
+                validate_bind_auth(non_loopback, Some("   ")).is_err(),
+                "non-loopback {non_loopback} with blank token must fail"
+            );
+        }
+
+        for non_loopback in ["0.0.0.0", "::", "192.168.1.10", "reach.internal"] {
+            assert!(
+                validate_bind_auth(non_loopback, Some("secret-token")).is_ok(),
+                "non-loopback {non_loopback} with token should pass"
+            );
+        }
     }
 
     #[test]
@@ -1115,6 +1187,40 @@ mod tests {
         assert!(!state.is_allowed_host("evil.com:4200"));
         assert!(!state.is_allowed_host("attacker.org"));
         assert!(!state.is_allowed_host(""));
+
+        // Loopback ::1 and localhost bind hosts also allow loopback Host headers
+        let mut ipv6_state = Arc::try_unwrap(test_state(None)).ok().unwrap_or_else(|| {
+            panic!("test_state should have refcount 1");
+        });
+        ipv6_state.bind_host = "::1".into();
+        assert!(ipv6_state.is_allowed_host("localhost:4200"));
+        assert!(ipv6_state.is_allowed_host("127.0.0.1:4200"));
+        assert!(ipv6_state.is_allowed_host("[::1]:4200"));
+
+        // Wildcard 0.0.0.0 bind does NOT auto-allow localhost / 127.0.0.1 / ::1
+        ipv6_state.bind_host = "0.0.0.0".into();
+        ipv6_state.public_host = "reach.example.com".into();
+        assert!(!ipv6_state.is_allowed_host("localhost:4200"));
+        assert!(!ipv6_state.is_allowed_host("127.0.0.1:4200"));
+        assert!(!ipv6_state.is_allowed_host("[::1]:4200"));
+        assert!(!ipv6_state.is_allowed_host("0.0.0.0:4200"));
+        assert!(!ipv6_state.is_allowed_host("evil.com:4200"));
+        assert!(ipv6_state.is_allowed_host("reach.example.com:4200"));
+
+        // Wildcard :: bind does NOT auto-allow loopback
+        ipv6_state.bind_host = "::".into();
+        assert!(!ipv6_state.is_allowed_host("localhost:4200"));
+        assert!(!ipv6_state.is_allowed_host("[::1]:4200"));
+        assert!(!ipv6_state.is_allowed_host("[::]:4200"));
+        assert!(ipv6_state.is_allowed_host("reach.example.com:4200"));
+
+        // Non-loopback specific IP bind allows bind_host and public_host, rejects loopback
+        ipv6_state.bind_host = "10.0.0.5".into();
+        assert!(!ipv6_state.is_allowed_host("localhost:4200"));
+        assert!(!ipv6_state.is_allowed_host("127.0.0.1:4200"));
+        assert!(!ipv6_state.is_allowed_host("[::1]:4200"));
+        assert!(ipv6_state.is_allowed_host("10.0.0.5:4200"));
+        assert!(ipv6_state.is_allowed_host("reach.example.com:4200"));
     }
 
     #[tokio::test]
@@ -1985,6 +2091,80 @@ mod tests {
             .header("Content-Type", "application/json")
             .header("X-Lease-Token", &lease.token)
             .body(Body::from(r#"{"reason": "auth"}"#))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_delete_lease_security_and_takeover_protection() {
+        let state = test_state(None);
+        let app = build_app(state.clone());
+
+        let lease = state.agent.lease_screen(0, "bot").unwrap();
+
+        // 1. "admin" without token or with wrong token -> 403 Forbidden
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/agent/screens/0/lease")
+            .header("Host", "127.0.0.1:4200")
+            .header("Content-Type", "application/json")
+            .body(Body::from(r#"{"owner": "admin"}"#))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // 2. Owner without token -> 403 Forbidden
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/agent/screens/0/lease")
+            .header("Host", "127.0.0.1:4200")
+            .header("Content-Type", "application/json")
+            .body(Body::from(r#"{"owner": "bot"}"#))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // 3. HandoffPending with valid token -> 409 Conflict (cannot_eject_human)
+        state
+            .agent
+            .request_takeover(0, Some("captcha".into()), None)
+            .unwrap();
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/agent/screens/0/lease")
+            .header("Host", "127.0.0.1:4200")
+            .header("X-Lease-Token", &lease.token)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let body_bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body_json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body_json.get("error").unwrap(), "cannot_eject_human");
+
+        // 4. HumanActive with valid token -> 409 Conflict (cannot_eject_human)
+        state.agent.human_connected(0).unwrap();
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/agent/screens/0/lease")
+            .header("Host", "127.0.0.1:4200")
+            .header("X-Lease-Token", &lease.token)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+
+        // 5. After human handback, valid token releases -> 200 OK
+        state.agent.human_handback(0).unwrap();
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/agent/screens/0/lease")
+            .header("Host", "127.0.0.1:4200")
+            .header("X-Lease-Token", &lease.token)
+            .body(Body::empty())
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);

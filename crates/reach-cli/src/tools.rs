@@ -155,8 +155,12 @@ pub fn resolve_profile_name(args: &serde_json::Value, screen: u32) -> (String, b
     if explicit_ephemeral {
         (format!("/tmp/ctx-{}", uuid::Uuid::new_v4()), true)
     } else if let Some(p) = explicit_profile {
-        let is_ephemeral = p.starts_with("/tmp/ctx-");
-        (p, is_ephemeral)
+        if let Some(suffix) = p.strip_prefix("/tmp/ctx-") {
+            if uuid::Uuid::parse_str(suffix).is_ok() {
+                return (p, true);
+            }
+        }
+        (crate::profile::normalize_profile_name(&p), false)
     } else if args.get("jars").is_some() {
         // Jars declared without explicit profile name: launch ephemeral browser context
         (format!("/tmp/ctx-{}", uuid::Uuid::new_v4()), true)
@@ -177,60 +181,73 @@ pub fn browse_command_with_hydration(
     browse_command_full(url, profile_dir, hydrated_json, None)
 }
 
+pub const BROWSE_HYDRATE_SCRIPT: &str = r#"
+import json
+import os
+import time
+
+p = os.environ.get("REACH_PROFILE_DIR", "")
+sf = "/workspace/.reach/state.json"
+hydrated_str = os.environ.get("REACH_HYDRATED_JSON", "")
+hydrated = json.loads(hydrated_str) if hydrated_str else None
+
+cookies = None
+if hydrated and hydrated.get("cookies"):
+    cookies = hydrated.get("cookies", [])
+else:
+    has_c = any(
+        os.path.exists(os.path.join(p, sub))
+        for sub in ["Default/Network/Cookies", "Default/Cookies", "Cookies"]
+    )
+    if not has_c and os.path.exists(sf):
+        try:
+            with open(sf) as f:
+                state = json.load(f)
+            cookies = state.get("cookies", [])
+        except Exception:
+            cookies = None
+
+if cookies:
+    try:
+        from playwright.sync_api import sync_playwright
+
+        now = time.time()
+        for c in cookies:
+            if c.get("expires", -1) <= 0:
+                c["expires"] = int(now + 86400 * 30)
+        with sync_playwright() as pw:
+            ctx = pw.chromium.launch_persistent_context(
+                p, headless=True, args=["--no-sandbox"]
+            )
+            ctx.add_cookies(cookies)
+            ctx.close()
+    except Exception:
+        pass
+"#;
+
 pub fn browse_command_full(
     url: &str,
     profile_dir: &str,
     hydrated_json: Option<&str>,
     cdp_port: Option<u16>,
 ) -> String {
-    let escaped_json = hydrated_json
-        .map(|j| format!("'''{}'''", j.replace('\\', "\\\\").replace('\'', "\\'")))
-        .unwrap_or_else(|| "None".to_string());
+    let quoted_profile = crate::docker::shell_single_quote(profile_dir);
+    let quoted_hydrated = crate::docker::shell_single_quote(hydrated_json.unwrap_or(""));
+    let quoted_script = crate::docker::shell_single_quote(BROWSE_HYDRATE_SCRIPT);
 
     let cdp_flag = match cdp_port {
         Some(port) => format!("--remote-debugging-port={port} "),
         None => String::new(),
     };
 
+    let quoted_url = crate::docker::shell_single_quote(&url.replace('\'', "%27"));
+
     format!(
-        "mkdir -p '{p}' && \
-         python3 -c \"import os, json, time; \
-           p = '{p}'; \
-           sf = '/workspace/.reach/state.json'; \
-           hydrated_str = {escaped_json}; \
-           hydrated = json.loads(hydrated_str) if hydrated_str else None; \
-           if hydrated and hydrated.get('cookies'): \
-               try: \
-                   from playwright.sync_api import sync_playwright; \
-                   now = time.time(); \
-                   cookies = hydrated.get('cookies', []); \
-                   for c in cookies: \
-                       if c.get('expires', -1) <= 0: c['expires'] = int(now + 86400 * 30); \
-                   with sync_playwright() as pw: \
-                       ctx = pw.chromium.launch_persistent_context(p, headless=True, args=['--no-sandbox']); \
-                       ctx.add_cookies(cookies); \
-                       ctx.close(); \
-               except Exception: pass; \
-           else: \
-               has_c = any(os.path.exists(os.path.join(p, sub)) for sub in ['Default/Network/Cookies', 'Default/Cookies', 'Cookies']); \
-               if not has_c and os.path.exists(sf): \
-                   try: \
-                       with open(sf) as f: state = json.load(f); \
-                       cookies = state.get('cookies', []); \
-                       if cookies: \
-                           from playwright.sync_api import sync_playwright; \
-                           now = time.time(); \
-                           for c in cookies: \
-                               if c.get('expires', -1) <= 0: c['expires'] = int(now + 86400 * 30); \
-                           with sync_playwright() as pw: \
-                               ctx = pw.chromium.launch_persistent_context(p, headless=True, args=['--no-sandbox']); \
-                               ctx.add_cookies(cookies); \
-                               ctx.close(); \
-                   except Exception: pass\" 2>/dev/null || true; \
+        "mkdir -p {quoted_profile} && \
+         REACH_PROFILE_DIR={quoted_profile} REACH_HYDRATED_JSON={quoted_hydrated} \
+         python3 -c {quoted_script} 2>/dev/null || true; \
          reach-chrome --no-sandbox --disable-gpu --no-first-run {cdp_flag}\
-         --user-data-dir='{p}' '{u}' >/dev/null 2>&1 &",
-        p = profile_dir,
-        u = url.replace('\'', "%27")
+         --user-data-dir={quoted_profile} {quoted_url} >/dev/null 2>&1 &"
     )
 }
 
@@ -478,6 +495,9 @@ pub async fn dispatch(
         }
         "playwright_eval" => {
             let script = args.get("script").and_then(|v| v.as_str()).unwrap_or("");
+            if let Err(resp) = require_allow_exec(ctx, target, "playwright_eval").await {
+                return resp;
+            }
             py(ctx, target, screen, script).await
         }
         "exec" => {
@@ -485,19 +505,8 @@ pub async fn dispatch(
                 .get("command")
                 .and_then(|v| v.as_str())
                 .unwrap_or("echo");
-            match ctx.docker.find(target).await {
-                Ok(sandbox) => {
-                    if !sandbox.allow_exec {
-                        return ToolResponse::error(format!(
-                            "exec capability denied: sandbox '{target}' was created without --allow-exec"
-                        ));
-                    }
-                }
-                Err(e) => {
-                    return ToolResponse::error(format!(
-                        "exec: failed to inspect sandbox '{target}': {e}"
-                    ));
-                }
+            if let Err(resp) = require_allow_exec(ctx, target, "exec").await {
+                return resp;
             }
             sh(ctx, target, screen, cmd).await
         }
@@ -691,6 +700,26 @@ pub async fn dispatch(
     }
 
     resp
+}
+
+async fn require_allow_exec(
+    ctx: &ToolContext<'_>,
+    target: &str,
+    tool_name: &str,
+) -> Result<(), ToolResponse> {
+    match ctx.docker.find(target).await {
+        Ok(sandbox) => {
+            if !sandbox.allow_exec {
+                return Err(ToolResponse::error(format!(
+                    "{tool_name} capability denied: sandbox '{target}' was created without --allow-exec"
+                )));
+            }
+            Ok(())
+        }
+        Err(e) => Err(ToolResponse::error(format!(
+            "{tool_name}: failed to inspect sandbox '{target}': {e}"
+        ))),
+    }
 }
 
 async fn sh(ctx: &ToolContext<'_>, target: &str, screen: u32, cmd: &str) -> ToolResponse {
@@ -926,5 +955,146 @@ mod tests {
         let (prof_custom, eph_custom) = resolve_profile_name(&explicit_args, 0);
         assert_eq!(prof_custom, "custom-prof");
         assert!(!eph_custom);
+    }
+
+    #[test]
+    fn test_resolve_profile_name_sanitizes_unsafe_inputs_and_preserves_ephemeral() {
+        for bad in [
+            "foo'; rm -rf /",
+            "../../etc/passwd",
+            "$(whoami)",
+            "name with spaces",
+            "\"quoted\";id",
+            "/tmp/ctx-evil;id",
+            "/tmp/ctx-../../etc",
+        ] {
+            let args = serde_json::json!({ "use_profile": bad });
+            let (prof, eph) = resolve_profile_name(&args, 0);
+            assert!(!eph, "unsafe input {bad} must not be treated as ephemeral");
+            assert!(!prof.contains('/'), "profile {prof} contained /");
+            assert!(!prof.contains(';'), "profile {prof} contained ;");
+            assert!(!prof.contains('\''), "profile {prof} contained '");
+            assert!(!prof.contains('"'), "profile {prof} contained \"");
+            assert!(!prof.contains('$'), "profile {prof} contained $");
+            assert!(!prof.contains('('), "profile {prof} contained (");
+            assert!(!prof.contains(' '), "profile {prof} contained space");
+
+            let args_alt = serde_json::json!({ "profile": bad });
+            let (prof_alt, eph_alt) = resolve_profile_name(&args_alt, 0);
+            assert!(!eph_alt);
+            assert_eq!(prof_alt, prof);
+        }
+
+        // Ephemeral flag preserves /tmp/ctx-<uuid>
+        let (eph_prof, is_eph) = resolve_profile_name(&serde_json::json!({ "ephemeral": true }), 0);
+        assert!(is_eph);
+        assert!(eph_prof.starts_with("/tmp/ctx-"));
+        assert!(uuid::Uuid::parse_str(eph_prof.strip_prefix("/tmp/ctx-").unwrap()).is_ok());
+
+        // Jars without explicit profile preserves /tmp/ctx-<uuid>
+        let (jar_prof, is_jar_eph) =
+            resolve_profile_name(&serde_json::json!({ "jars": ["github"] }), 0);
+        assert!(is_jar_eph);
+        assert!(jar_prof.starts_with("/tmp/ctx-"));
+        assert!(uuid::Uuid::parse_str(jar_prof.strip_prefix("/tmp/ctx-").unwrap()).is_ok());
+
+        // Explicit valid /tmp/ctx-<uuid> is preserved as ephemeral
+        let valid_ctx = format!("/tmp/ctx-{}", uuid::Uuid::new_v4());
+        let (ctx_prof, is_ctx_eph) =
+            resolve_profile_name(&serde_json::json!({ "use_profile": valid_ctx }), 0);
+        assert!(is_ctx_eph);
+        assert_eq!(ctx_prof, valid_ctx);
+    }
+
+    #[test]
+    fn browse_hydrate_script_is_valid_python_syntax() {
+        let output = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(format!(
+                "import ast; ast.parse({:?})",
+                BROWSE_HYDRATE_SCRIPT
+            ))
+            .output()
+            .expect("python3 must be available on host");
+        assert!(
+            output.status.success(),
+            "BROWSE_HYDRATE_SCRIPT must be valid Python syntax: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn browse_command_full_safely_quotes_hydration_and_profile_dir() {
+        let tricky_profile = "/tmp/ctx-test'$(id);echo";
+        let tricky_json = serde_json::json!({
+            "cookies": [{
+                "name": "tok'\"$(id);",
+                "value": "val\\1'2\"3\nline",
+                "domain": ".example.com",
+                "path": "/",
+                "expires": -1
+            }]
+        })
+        .to_string();
+
+        let cmd = browse_command_full(
+            "https://example.com/?q='test'",
+            tricky_profile,
+            Some(&tricky_json),
+            Some(9222),
+        );
+        assert!(cmd.contains("REACH_PROFILE_DIR="));
+        assert!(cmd.contains("REACH_HYDRATED_JSON="));
+        assert!(cmd.contains("--remote-debugging-port=9222"));
+
+        // Verify bash + python3 safely parses REACH_PROFILE_DIR and REACH_HYDRATED_JSON without injection
+        let verify_cmd = format!(
+            "REACH_PROFILE_DIR={} REACH_HYDRATED_JSON={} python3 -c 'import json, os; print(json.dumps({{\"p\": os.environ[\"REACH_PROFILE_DIR\"], \"j\": json.loads(os.environ[\"REACH_HYDRATED_JSON\"])}}))'",
+            crate::docker::shell_single_quote(tricky_profile),
+            crate::docker::shell_single_quote(&tricky_json),
+        );
+        let output = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(verify_cmd)
+            .output()
+            .expect("bash must be available");
+        assert!(
+            output.status.success(),
+            "bash/python3 failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(parsed["p"], tricky_profile);
+        assert_eq!(parsed["j"]["cookies"][0]["name"], "tok'\"$(id);");
+    }
+
+    #[tokio::test]
+    async fn playwright_eval_inspects_sandbox_allow_exec_before_execution() {
+        let docker = DockerClient::new(None).unwrap();
+        let ctx = ToolContext {
+            docker: &docker,
+            public_host: "localhost".into(),
+            agent: None,
+            profile_broker: None,
+            cookie_jars: None,
+            owner: None,
+        };
+
+        let resp = dispatch(
+            &ctx,
+            "playwright_eval",
+            &serde_json::json!({ "script": "print('pwned')" }),
+            "nonexistent-sandbox-r1",
+        )
+        .await;
+        assert!(resp.is_error);
+        let text = match &resp.content[0] {
+            crate::mcp::ContentBlock::Text { text } => text,
+            _ => panic!("expected text error"),
+        };
+        assert!(
+            text.contains("playwright_eval: failed to inspect sandbox 'nonexistent-sandbox-r1'"),
+            "unexpected error: {text}"
+        );
     }
 }
