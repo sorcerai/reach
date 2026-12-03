@@ -44,6 +44,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     less \
     python3 \
     python3-pip \
+    libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Layer 2: Google Chrome (amd64 only — there is no arm64 Linux Chrome build).
@@ -70,6 +71,7 @@ RUN pip install --break-system-packages \
     playwright \
     "scrapling[fetchers]" \
     websockify \
+    && apt-get update \
     && playwright install-deps chromium \
     && playwright install chromium \
     && scrapling install \

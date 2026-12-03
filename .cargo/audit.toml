@@ -1,0 +1,7 @@
+[advisories]
+ignore = [
+    # Match deny.toml: prometheus 0.13 pulls protobuf 2.28.0 for HTTP text export only (never parses untrusted input).
+    "RUSTSEC-2024-0437",
+    # Match deny.toml: chrono 0.4.45 marked unmaintained upstream (no vulnerability / no safe drop-in upgrade).
+    "RUSTSEC-2026-0543",
+]
