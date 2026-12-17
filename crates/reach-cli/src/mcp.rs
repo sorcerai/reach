@@ -39,6 +39,24 @@ pub struct JsonRpcError {
     pub data: Option<serde_json::Value>,
 }
 
+pub fn parse_error() -> JsonRpcResponse {
+    JsonRpcResponse::error(RequestId::Number(0), -32700, "parse error")
+}
+
+/// Identical discovery and denial responses on HTTP and stdio. Strict sessions
+/// have no Docker dispatch capability, even if the guest claims a different profile.
+pub fn tier1_response(req: &JsonRpcRequest) -> JsonRpcResponse {
+    let id = req.id.clone();
+    match req.method.as_str() {
+        "initialize" => {
+            JsonRpcResponse::success(id, serde_json::json!(McpInitializeResult::default()))
+        }
+        "notifications/initialized" | "ping" => JsonRpcResponse::success(id, serde_json::json!({})),
+        "tools/list" => JsonRpcResponse::success(id, serde_json::json!({"tools": []})),
+        _ => JsonRpcResponse::error(id, -32003, crate::tools::TIER1_DENIED),
+    }
+}
+
 impl JsonRpcResponse {
     pub fn success(id: RequestId, result: serde_json::Value) -> Self {
         Self {
@@ -464,6 +482,9 @@ impl SseMessage {
 // ═══════════════════════════════════════════════════════════
 
 pub fn tool_definitions() -> Vec<ToolDefinition> {
+    if !crate::tools::raw_tools_allowed() {
+        return Vec::new();
+    }
     vec![
         ToolDefinition {
             name: "screenshot".into(),

@@ -9,6 +9,8 @@ SOURCE_VM="${MICROVM_SOURCE_VM:-reach-lab}"
 GOLDEN_IMAGE="${MICROVM_GOLDEN_IMAGE:-reach:golden}"
 BASE_IMAGE="${MICROVM_BASE_IMAGE:-reach:latest}"
 MODE="${MICROVM_MODE:-auto}"
+REACH_EXECUTION_PROFILE="${REACH_EXECUTION_PROFILE-legacy}"
+FPSS_NETWORK="${REACH_FPSS_DOCKER_NETWORK:-none}"
 
 # Styling
 BOLD='\033[1m'
@@ -41,7 +43,74 @@ detect_mode() {
     fi
 }
 
-RESOLVED_MODE="$(detect_mode)"
+case "$REACH_EXECUTION_PROFILE" in
+    legacy) RESOLVED_MODE="$(detect_mode)" ;;
+    fpss-tier1)
+        if [ -n "${REACH_FPSS_LIFECYCLE_HOOK:-}" ] &&
+            { [ "${REACH_FPSS_ALLOW_TEST_HOOK:-}" != 1 ] || [[ "$REACH_FPSS_LIFECYCLE_HOOK" != /* ]]; }; then
+            error "invalid_test_lifecycle_hook"
+            exit 1
+        fi
+        # No auto-selection or fallback to a different runtime.
+        case "$MODE" in
+            docker|docker-isolated) RESOLVED_MODE=docker ;;
+            orb) RESOLVED_MODE=orb ;;
+            *) error "unknown_backend: select MICROVM_MODE=docker or orb explicitly"; exit 1 ;;
+        esac
+        ;;
+    *) error "Unknown execution profile"; exit 1 ;;
+esac
+
+strict_admission() {
+    local scripts local_id verdict backend="$RESOLVED_MODE"
+    scripts="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [ "$backend" = docker ]; then backend=docker-isolated; fi
+    if ! verdict="$("$scripts/fpss_admission.sh" \
+        --policy "${REACH_FPSS_POLICY_FILE-$scripts/../config/fpss/edge-policy.json}" \
+        --backend "$backend" --digest "${REACH_FPSS_DIGEST:-}")"; then
+        printf '%s\n' "$verdict"
+        exit 1
+    fi
+    if ! [[ "$verdict" == '{"admitted":true,'* ]]; then
+        error "invalid_admission_verdict"
+        exit 1
+    fi
+
+    # orbctl clones by mutable name. Even a qualified policy cannot pin that
+    # operation to the verified template with this adapter.
+    if [ "$backend" = orb ]; then
+        error "immutable_orb_clone_unavailable"
+        exit 1
+    fi
+    GOLDEN_IMAGE="$REACH_FPSS_DIGEST"
+    if ! local_id="$(docker image inspect --format '{{.Id}}' "$GOLDEN_IMAGE" 2>/dev/null)" ||
+        [ "$local_id" != "$GOLDEN_IMAGE" ]; then
+        error "local_image_digest_mismatch"
+        exit 1
+    fi
+    FPSS_EVIDENCE_REF="$(python3 -I -c 'import json, sys; print(json.load(sys.stdin)["containment_evidence_ref"])' <<< "$verdict")"
+    printf '%s\n' "$verdict"
+}
+
+# Host-only hook. "revoke NAME REASON [ID]" owns local termination, including
+# during broker outages. Register with --replace verifies before retiring the old ID.
+fpss_lifecycle() {
+    if [ -n "${REACH_FPSS_LIFECYCLE_HOOK:-}" ]; then
+        "$REACH_FPSS_LIFECYCLE_HOOK" "$@"
+    else
+        reach fpss "$@"
+    fi
+}
+
+fpss_cleanup() {
+    if [ -n "${FPSS_STARTING_ID:-}" ]; then
+        # Fence cleanup to this exact container, even after a concurrent reset.
+        if ! fpss_lifecycle revoke "$FPSS_STARTING_NAME" startup_failed "$FPSS_STARTING_ID"; then
+            docker rm -f "$FPSS_STARTING_ID" >/dev/null 2>&1 || error "local cleanup unconfirmed"
+        fi
+    fi
+    rmdir "$DOCKER_CONFIG"
+}
 
 # Time helper in milliseconds
 get_time_ms() {
@@ -270,7 +339,7 @@ port = int(sys.argv[1])
 while port < 65535:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        s.bind(('0.0.0.0', port))
+        s.bind(('127.0.0.1', port))
         s.close()
         print(port)
         break
@@ -284,36 +353,47 @@ docker_spawn() {
     local vnc_port="${2:-}"
     local novnc_port="${3:-}"
     local health_port="${4:-}"
-
-    if [ -z "$vnc_port" ]; then
-        vnc_port="$(find_available_port 5900)"
+    local -a run_args=()
+    if [ "$REACH_EXECUTION_PROFILE" = fpss-tier1 ]; then
+        run_args+=(--env=REACH_EXECUTION_PROFILE=fpss-tier1 --pull=never "--network=$FPSS_NETWORK" --cap-drop=ALL --security-opt=no-new-privileges:true)
+    else
+        run_args+=(--name "$name")
+        vnc_port="${vnc_port:-$(find_available_port 5900)}"
+        novnc_port="${novnc_port:-$(find_available_port 6080)}"
+        health_port="${health_port:-$(find_available_port 8400)}"
+        run_args+=(-p "127.0.0.1:${vnc_port}:5900"
+                   -p "127.0.0.1:${novnc_port}:6080"
+                   -p "127.0.0.1:${health_port}:8400")
     fi
-    if [ -z "$novnc_port" ]; then
-        novnc_port="$(find_available_port 6080)"
-    fi
-    if [ -z "$health_port" ]; then
-        health_port="$(find_available_port 8400)"
-    fi
+    log "Spawning fresh Docker sandbox [${BOLD}${name}${NC}]..."
 
-    log "Spawning fresh Docker sandbox [${BOLD}${name}${NC}] (ports: ${vnc_port}, ${novnc_port}, ${health_port})..."
-
-    if docker ps -a --format '{{.Names}}' | grep -qx "$name"; then
-        warn "Container [${name}] already exists. Nuking first..."
-        docker rm -f "$name" >/dev/null 2>&1
+    if [ "$REACH_EXECUTION_PROFILE" = legacy ]; then
+        if docker ps -a --format '{{.Names}}' | grep -Fqx -- "$name"; then
+            warn "Container [${name}] already exists. Nuking first..."
+            docker rm -f "$name" >/dev/null 2>&1
+        fi
+        docker_golden_init
     fi
-
-    docker_golden_init
 
     local t0 t1 duration
     t0=$(get_time_ms)
 
     local cid
-    cid="$(docker run -d \
-        --name "$name" \
-        -p "${vnc_port}:5900" \
-        -p "${novnc_port}:6080" \
-        -p "${health_port}:8400" \
-        "$GOLDEN_IMAGE")"
+    if [ "$REACH_EXECUTION_PROFILE" = legacy ]; then
+        cid="$(docker run -d "${run_args[@]}" "$GOLDEN_IMAGE")"
+    else
+        # Stage under a Docker-generated name so an invalid candidate never
+        # displaces the running instance. Cleanup is fenced to the staged ID.
+        local reason=replacement
+        if [ "$CMD" = reset ]; then reason=reset; fi
+        cid="$(docker create "${run_args[@]}" "$GOLDEN_IMAGE")"
+        [[ "$cid" =~ ^[0-9a-f]{64}$ ]] || { error "invalid_container_id"; exit 1; }
+        FPSS_STARTING_NAME="$name"
+        FPSS_STARTING_ID="$cid"
+        fpss_lifecycle register "$name" "$cid" "$FPSS_EVIDENCE_REF" --replace "$reason"
+        docker rename "$cid" "$name"
+        docker start "$cid" >/dev/null
+    fi
 
     t1=$(get_time_ms)
     duration=$((t1 - t0))
@@ -323,17 +403,26 @@ docker_spawn() {
 
     success "Docker sandbox [${BOLD}${name}${NC}] spawned in ${BOLD}${duration}ms${NC}!"
     echo -e "  ${PURPLE}•${NC} Container:   ${BOLD}${cid:0:12}${NC}"
-    echo -e "  ${PURPLE}•${NC} noVNC:       ${BLUE}${novnc_url}${NC}"
-    echo -e "  ${PURPLE}•${NC} Supervisor:  ${BLUE}${health_url}${NC}"
+    if [ "$REACH_EXECUTION_PROFILE" = legacy ]; then
+        echo -e "  ${PURPLE}•${NC} noVNC:       ${BLUE}${novnc_url}${NC}"
+        echo -e "  ${PURPLE}•${NC} Supervisor:  ${BLUE}${health_url}${NC}"
+    fi
 
-    docker_healthcheck "$name" "$health_port" "$novnc_port"
+    docker_healthcheck "${FPSS_STARTING_ID:-$name}" "$health_port" "$novnc_port"
+    FPSS_STARTING_ID=""
 }
 
 docker_healthcheck() {
     local name="$1"
     local health_port="${2:-}"
     local novnc_port="${3:-}"
+    local -a probe=(curl)
 
+    if [ "$REACH_EXECUTION_PROFILE" = fpss-tier1 ]; then
+        probe=(docker exec "$name" curl)
+        health_port=8400
+        novnc_port=6080
+    fi
     if [ -z "$health_port" ]; then
         health_port="$(docker port "$name" 8400/tcp 2>/dev/null | head -n 1 | awk -F: '{print $NF}' || true)"
         if [ -z "$health_port" ]; then health_port="8400"; fi
@@ -352,10 +441,10 @@ docker_healthcheck() {
     while [ $attempts -lt $max_attempts ]; do
         attempts=$((attempts + 1))
         local health_resp
-        health_resp="$(curl -s --connect-timeout 1 "http://localhost:${health_port}/health" 2>/dev/null || true)"
+        health_resp="$("${probe[@]}" -s --connect-timeout 1 "http://127.0.0.1:${health_port}/health" 2>/dev/null || true)"
         if echo "$health_resp" | grep -q '"status":"healthy"'; then
             local vnc_resp
-            vnc_resp="$(curl -sI --connect-timeout 1 "http://localhost:${novnc_port}/vnc.html" 2>/dev/null | head -n 1 || true)"
+            vnc_resp="$("${probe[@]}" -sI --connect-timeout 1 "http://127.0.0.1:${novnc_port}/vnc.html" 2>/dev/null | head -n 1 || true)"
             if echo "$vnc_resp" | grep -q '200 OK'; then
                 healthy=true
                 break
@@ -395,13 +484,15 @@ docker_reset() {
     local vnc_port=""
     local novnc_port=""
     local health_port=""
-    if docker ps -a --format '{{.Names}}' | grep -qx "$name"; then
+    if [ "$REACH_EXECUTION_PROFILE" = legacy ] && docker ps -a --format '{{.Names}}' | grep -Fqx -- "$name"; then
         vnc_port="$(docker port "$name" 5900/tcp 2>/dev/null | head -n 1 | awk -F: '{print $NF}' || true)"
         novnc_port="$(docker port "$name" 6080/tcp 2>/dev/null | head -n 1 | awk -F: '{print $NF}' || true)"
         health_port="$(docker port "$name" 8400/tcp 2>/dev/null | head -n 1 | awk -F: '{print $NF}' || true)"
     fi
 
-    docker_nuke "$name"
+    if [ "$REACH_EXECUTION_PROFILE" = legacy ]; then
+        docker_nuke "$name"
+    fi
     docker_spawn "$name" "$vnc_port" "$novnc_port" "$health_port"
 
     t1=$(get_time_ms)
@@ -452,6 +543,35 @@ EOF
 
 CMD="${1:-help}"
 shift || true
+FPSS_STARTING_ID=""
+
+if [ "$REACH_EXECUTION_PROFILE" = fpss-tier1 ]; then
+    if [ "$CMD" != list ] && ! [[ ${1:-} =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
+        error "Invalid instance name"
+        exit 1
+    fi
+    if [ "$RESOLVED_MODE" = docker ]; then
+        # Use the local daemon without inheriting Docker CLI proxy credentials.
+        unset DOCKER_HOST DOCKER_CONTEXT
+        DOCKER_CONFIG="$(mktemp -d)"
+        export DOCKER_CONFIG
+        trap fpss_cleanup EXIT
+    fi
+    case "$CMD" in
+        spawn|fork|reset)
+            # Verify replacement before inspecting or deleting an instance.
+            strict_admission
+            ;;
+        nuke)
+            fpss_lifecycle revoke "$1" destroy
+            exit 0
+            ;;
+        golden-init|exec|vnc)
+            error "Command unavailable in fpss-tier1"
+            exit 1
+            ;;
+    esac
+fi
 
 case "$CMD" in
     golden-init)

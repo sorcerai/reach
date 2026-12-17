@@ -130,6 +130,7 @@ pub fn parse_memory(s: &str) -> Result<u64, String> {
 }
 
 pub async fn run(args: CreateArgs) -> anyhow::Result<()> {
+    super::fpss::guard_docker_start()?;
     let cfg = ReachConfig::load();
     let resolution = Resolution::parse(&args.resolution)?;
 

@@ -18,16 +18,18 @@ pub enum VaultCommand {
     /// Retrieve stored credentials for a domain
     Get(GetArgs),
     /// List all domains stored in the vault
+    #[command(alias = "status")]
     List,
     /// Delete credentials for a domain from the vault
     Delete(DeleteArgs),
     /// Generate current 6-digit TOTP code for a domain
     Totp(TotpArgs),
     /// Synthetically type domain credentials (user, pass, totp) into a sandbox
+    #[command(alias = "fill")]
     Inject(InjectArgs),
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Clone)]
 pub struct SetArgs {
     /// Domain to store credentials for (e.g. github.com or https://github.com/login)
     pub domain: String,
@@ -43,6 +45,12 @@ pub struct SetArgs {
     /// Optional Base32 TOTP secret
     #[arg(long, short = 't')]
     pub totp: Option<String>,
+}
+
+impl std::fmt::Debug for SetArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SetArgs([REDACTED])")
+    }
 }
 
 #[derive(Args, Debug, Clone)]
@@ -86,6 +94,13 @@ pub struct InjectArgs {
 }
 
 pub async fn run(args: VaultArgs) -> anyhow::Result<()> {
+    if !reach_cli::tools::raw_tools_allowed() {
+        if matches!(args.command, VaultCommand::List) {
+            println!("FPSS Tier 1 vault disabled");
+            return Ok(());
+        }
+        anyhow::bail!(reach_cli::tools::TIER1_DENIED);
+    }
     match args.command {
         VaultCommand::Set(set_args) => run_set(set_args),
         VaultCommand::Get(get_args) => run_get(get_args),

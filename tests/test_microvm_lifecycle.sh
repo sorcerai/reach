@@ -5,6 +5,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 MICROVM="$REPO_DIR/scripts/microvm.sh"
+ADMISSION="$REPO_DIR/scripts/fpss_admission.sh"
+TESTS_RUN=0
 
 BOLD='\033[1m'
 GREEN='\033[0;32m'
@@ -30,10 +32,21 @@ if [ ! -x "$MICROVM" ]; then
 fi
 pass "Lifecycle script found and executable"
 
+[ -x "$ADMISSION" ] || fail "Missing executable admission gate"
+bash -n "$MICROVM"
+bash -n "$ADMISSION"
+if verdict="$(REACH_EXECUTION_PROFILE=fpss-tier1 MICROVM_MODE=docker \
+    REACH_FPSS_POLICY_FILE=/dev/null "$MICROVM" spawn "reach-denied-$$")"; then
+    fail "Strict startup accepted a missing policy"
+fi
+[[ "$verdict" == *'"reason_code":"missing_policy"'* ]] || fail "Missing admission denial"
+pass "Shell syntax and strict admission integration"
+
 # ═══════════════════════════════════════════════════════════
 # 1. ORBSTACK MICROVM VERIFICATION
 # ═══════════════════════════════════════════════════════════
 if command -v orbctl >/dev/null 2>&1; then
+    export MICROVM_MODE=orb
     info "Running OrbStack MicroVM lifecycle tests..."
     TEST_VM="reach-test-verify-$$"
 
@@ -94,6 +107,7 @@ if command -v orbctl >/dev/null 2>&1; then
         fail "Instance $TEST_VM still exists after nuke!"
     fi
     pass "nuke succeeded in ${nuke_time}ms with zero residue"
+    TESTS_RUN=$((TESTS_RUN + 1))
 else
     echo "orbctl not found on this host; skipping OrbStack microVM test."
 fi
@@ -166,8 +180,20 @@ if [ "$RUN_DOCKER" = true ]; then
         fail "Container $TEST_CONTAINER still exists after nuke!"
     fi
     pass "Docker container nuked in ${nuke_time}ms"
+    TESTS_RUN=$((TESTS_RUN + 1))
+else
+    echo "Docker or reach:latest unavailable; skipping Docker sandbox test."
 fi
 
+if [ "$TESTS_RUN" -eq 0 ]; then
+    if [ "${REQUIRE_BACKEND:-0}" = 1 ]; then
+        fail "REQUIRE_BACKEND=1 but zero backends exercised"
+    fi
+    echo "WARNING: zero backends exercised. Lifecycle tests skipped." >&2
+    exit 0
+fi
+
+echo "Backends exercised: $TESTS_RUN"
 echo -e "${BOLD}═══════════════════════════════════════════════════════════${NC}"
 echo -e "${GREEN}${BOLD}ALL MICROVM & SANDBOX LIFECYCLE TESTS PASSED!${NC}"
 echo -e "${BOLD}═══════════════════════════════════════════════════════════${NC}"

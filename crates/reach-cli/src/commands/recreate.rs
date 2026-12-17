@@ -15,6 +15,7 @@ pub struct RecreateArgs {
 }
 
 pub async fn run(args: RecreateArgs) -> anyhow::Result<()> {
+    super::fpss::guard_docker_start()?;
     let cfg = ReachConfig::load();
     let docker = DockerClient::new(cfg.docker.socket_path())?;
     let sandbox = docker.recreate(&args.target, args.image).await?;

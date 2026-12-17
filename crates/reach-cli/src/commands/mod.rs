@@ -6,6 +6,7 @@ pub mod create;
 pub mod destroy;
 pub mod drive;
 pub mod exec;
+pub mod fpss;
 pub mod jar;
 pub mod list;
 pub mod record;
@@ -26,6 +27,8 @@ pub enum Command {
     Destroy(destroy::DestroyArgs),
     /// Destroy and recreate a sandbox, keeping its workspace and profile volumes
     Recreate(recreate::RecreateArgs),
+    /// Inspect, revoke and reconcile FPSS runs on this host
+    Fpss(fpss::FpssArgs),
     /// List running sandbox containers
     List,
     /// Attach MCP stdio bridge to a sandbox
@@ -57,10 +60,28 @@ pub enum Command {
 }
 
 pub async fn run(cmd: Command) -> anyhow::Result<()> {
+    // Create/recreate and destroy have their own admission and revocation gates.
+    if !reach_cli::tools::raw_tools_allowed()
+        && !matches!(
+            &cmd,
+            Command::Create(_)
+                | Command::Recreate(_)
+                | Command::Destroy(_)
+                | Command::Fpss(_)
+                | Command::List
+                | Command::Connect(_)
+                | Command::Serve(_)
+                | Command::Vault(_)
+                | Command::Browse(_)
+        )
+    {
+        anyhow::bail!(reach_cli::tools::TIER1_DENIED);
+    }
     match cmd {
         Command::Create(args) => create::run(args).await,
         Command::Destroy(args) => destroy::run(args).await,
         Command::Recreate(args) => recreate::run(args).await,
+        Command::Fpss(args) => fpss::run(args).await,
         Command::List => list::run().await,
         Command::Connect(args) => connect::run(args).await,
         Command::Exec(args) => exec::run(args).await,

@@ -161,6 +161,86 @@ reach-supervisor/
 | 6080 | noVNC (container) | HTTP/WS | Browser-based VNC viewer |
 | 8400 | reach-supervisor (container) | HTTP | Health checks and Prometheus metrics |
 
+## MicroVM execution profiles
+
+`scripts/microvm.sh` defaults to `REACH_EXECUTION_PROFILE=legacy` for local
+development. Docker publishes VNC, noVNC and health ports on loopback only.
+The profile also gates `reach create`, `recreate` and `destroy`. Direct Docker
+and Compose commands remain outside the launcher.
+
+With `REACH_EXECUTION_PROFILE=fpss-tier1`, select `MICROVM_MODE=docker`
+explicitly. Before spawn, fork or reset, the host runs `scripts/fpss_admission.sh`
+and checks the exact local Docker image ID in `REACH_FPSS_DIGEST`. The launcher
+uses the local daemon, disables pulls, drops all capabilities and sets
+no-new-privileges. Networking defaults to `none`. Strict Docker launches publish
+no host ports and always run health probes inside the container.
+`REACH_FPSS_DOCKER_NETWORK` must match a broker-only network in both policy and
+evidence. OrbStack Linux machines share a kernel and retain internet access.
+Even with separate qualification and attestation, the current OrbStack adapter
+cannot clone by immutable digest, so strict launches remain disabled there.
+
+The host controls `REACH_FPSS_POLICY_FILE` and `REACH_FPSS_EGRESS_EVIDENCE`.
+Keep both outside guest control. The bundled `config/fpss/edge-policy.json`
+uses a synthetic digest, a reserved broker origin and no trusted reports.
+It denies startup until an operator independently verifies the host controls
+and pins the report's canonical JSON SHA-256 in `approved_evidence_digests`.
+The gate verifies that pin and expiry. It does not install firewall rules.
+
+- The v1 report binds `backend` (`docker-isolated`), `digest`, `network`,
+  UTC `expires_at` (`YYYY-MM-DDTHH:MM:SSZ`) and three true flags
+  `host_enforced`, `mounts_enforced` and `host_integration_disabled`.
+  Its `egress` must match the policy's IPv4, IPv6 and DNS default deny rules.
+  Only the enrolled HTTPS broker origin is allowed, or an empty list for
+  `none`. See `tests/test_fpss_admission.sh` for synthetic enrollment.
+- The standalone gate accepts `--policy`, `--backend`, `--digest` and
+  `--egress-evidence`. Any nonempty `--mounts` or `--guest-env` list
+  (`REACH_FPSS_MOUNTS` or `REACH_FPSS_GUEST_ENV`, names only) is denied.
+
+### Strict host lifecycle
+
+Use `scripts/microvm.sh` for strict launches. The ordinary Rust create and
+recreate paths cannot enforce containment before startup and refuse this
+profile. The launcher stages an unnamed, stopped container. Under the
+registry lock, `reach fpss register --replace` verifies the new grant, replay
+identifiers, expected work, witness ACK and live authority before revoking
+any previous run. It registers the full Docker ID and confirms activation.
+The launcher then renames and starts that ID. An unmanaged name collision
+fails closed. Strict destroy and nuke target the registered ID.
+
+Set `REACH_FPSS_STATE_DIR` to a private absolute directory on durable host
+storage. Supply fresh `REACH_FPSS_RUN_ENVELOPE_FILE` and
+`REACH_FPSS_WORK_MANIFEST_FILE` inputs for each launch. The execution spec
+hash covers the canonical JSON object with `containment_evidence_ref`,
+`instance_name` and `manifest_authority`. The latter contains `authority_epoch`,
+`lease_id`, `task_id` and `task_version`. The manifest reference binds the same
+authority, `run_id`, `spec_hash` and `witness_ack_ref`.
+
+The default hook runs `reach fpss`. Until the HTTP client is available, a
+trusted `REACH_FPSS_HOST_ADAPTER` executable must verify the issuer and
+transport binding, resolve signed work and the witness ACK, query live
+authority and confirm broker operations. See `commands/fpss.rs` for the
+stdin protocol. The adapter must be an absolute path to an executable
+regular file owned by the effective user, with no group or other write
+permission. Symlinks are refused for the adapter and both input files.
+For isolated launcher tests only, setting `REACH_FPSS_ALLOW_TEST_HOOK=1`
+allows an absolute `REACH_FPSS_LIFECYCLE_HOOK` to replace the entire hook,
+including local termination. Never expose either override to the guest.
+
+Phase 5 must enforce live authority withdrawal and grant expiry throughout
+execution before running credential-bearing workloads. The launcher checks
+admission and activation only.
+
+Use `reach fpss status [NAME]` to inspect checkpoints, `reach fpss revoke NAME`
+to withdraw authority and `reach fpss reconcile NAME` to retry interrupted
+teardown and pending witness delivery. An unconfirmed revocation blocks
+name reuse even after local destruction. The local pending record still
+requires independent witnessing.
+
+The planned Proxmox1 Tier 1 Broker keeps OAuth credentials outside the
+throwaway guest. The host authenticates to the broker over mTLS. The guest
+receives only a per-run channel for typed calls and sanitized results.
+Admission alone does not establish that channel or authorize broker actions.
+
 ## Security Considerations
 
 - The sandbox user (`sandbox`) has passwordless sudo. This is intentional for agent flexibility but means the container should be treated as untrusted.

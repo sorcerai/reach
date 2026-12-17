@@ -7,6 +7,17 @@ use crate::docker::{
 };
 use crate::mcp::ToolResponse;
 
+pub const TIER1_DENIED: &str = "FPSS Tier 1 (fpss-tier1) denies raw desktop tools and credential delivery; use the typed broker";
+
+/// The host profile is authoritative. No guest argument can enroll a raw desktop
+/// tool. Unknown or invalid profiles also fail closed.
+pub fn raw_tools_allowed() -> bool {
+    matches!(
+        crate::fpss::ExecutionProfile::from_env(),
+        Ok(crate::fpss::ExecutionProfile::Legacy)
+    )
+}
+
 pub struct ToolContext<'a> {
     pub docker: &'a DockerClient,
     pub public_host: String,
@@ -472,6 +483,9 @@ pub async fn dispatch(
     args: &serde_json::Value,
     target: &str,
 ) -> ToolResponse {
+    if !raw_tools_allowed() {
+        return ToolResponse::error(TIER1_DENIED);
+    }
     let screen = screen_for(args);
     let display = display_for(screen);
 

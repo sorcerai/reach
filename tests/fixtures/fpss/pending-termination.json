@@ -1,0 +1,26 @@
+{
+  "signed_receipt": {
+    "receipt": {
+      "run_id": "run-1",
+      "tenant_id": "synthetic-internal",
+      "spec_hash": "sha256:1ba925bdc0247d1f80af8e079b861eba21a428479b15ce4d139f8193e6a5e763",
+      "version": 1,
+      "seq": 7,
+      "prev_hash": "sha256:bdafe97ccd2bf8d4f0c7dee0012283f9c57263986f37b36b9b1b00969dbbf5dd",
+      "occurred_at": "2026-01-01T00:00:23Z",
+      "event": "run.terminated",
+      "side_effect_class": "bounded-synthetic",
+      "idempotency_key": "event-7",
+      "evidence_digest": "sha256:5a1a48aca8ad7bab8cdcc54044b589e560a8efe691d4ba8fe0731a41847e2988",
+      "vigil_kid": "test-vigil"
+    },
+    "vigil_sig": "0GRn0D9kdL0sY6j2j6YzlEVoOj0NZGzX5jlNSpkfKdxvSGgcneT_7NbGj_qmhZ-zzPtOgNmIwCDlJpKD8rs5Bw"
+  },
+  "evidence_refs": [
+    "sha256:5a1a48aca8ad7bab8cdcc54044b589e560a8efe691d4ba8fe0731a41847e2988"
+  ],
+  "reason": "witness_unavailable",
+  "recorded_at": "2026-01-01T00:00:23Z",
+  "recorder_kid": "test-recorder",
+  "sig": "B-yqeC5taXGJlfaQoXohFdVXf-3X1pwhx8rJunfsDZEqeBd3qWDRHB7v1NobV8gLjK7Uey1Yp-bDWo5fA4dsDg"
+}

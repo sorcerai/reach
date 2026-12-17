@@ -1,0 +1,11 @@
+{
+  "run_id": "run-1",
+  "spec_hash": "sha256:1ba925bdc0247d1f80af8e079b861eba21a428479b15ce4d139f8193e6a5e763",
+  "manifest_authority": {
+    "authority_epoch": 7,
+    "lease_id": "lease-1",
+    "task_id": "task-1",
+    "task_version": "v1"
+  },
+  "witness_ack_ref": "sha256:bd02e9e26f27fafae95bd4dadf2214e57c68700048e314e351f9f850dacf6d70"
+}

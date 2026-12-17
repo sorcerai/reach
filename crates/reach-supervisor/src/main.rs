@@ -7,8 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 
+fn main() -> anyhow::Result<()> {
+    // SAFETY: no threads, runtime, tracing or child processes exist yet.
+    unsafe { processes::secure_startup_environment()? };
+    run()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

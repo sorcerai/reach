@@ -10,6 +10,9 @@ pub struct DestroyArgs {
 }
 
 pub async fn run(args: DestroyArgs) -> anyhow::Result<()> {
+    if super::fpss::destroy_if_strict(&args.target).await? {
+        return Ok(());
+    }
     let cfg = ReachConfig::load();
     let docker = DockerClient::new(cfg.docker.socket_path())?;
     docker.destroy(&args.target).await?;

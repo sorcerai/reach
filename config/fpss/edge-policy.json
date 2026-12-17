@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "profile": "fpss-tier1",
+  "allowed_backends": ["docker-isolated"],
+  "approved_digests": {
+    "synthetic-test-only": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "approved_evidence_digests": [],
+  "broker_url": "https://proxmox1-broker.invalid",
+  "docker_network": "none",
+  "egress": {
+    "default_policy": "deny",
+    "ipv4_enforced": true,
+    "ipv6_enforced": true,
+    "dns_enforced": true,
+    "allowed_destinations": ["https://proxmox1-broker.invalid"]
+  },
+  "disallowed_mounts": [
+    "~/.aws", "~/.ssh", "~/.config/gcloud", "~/.claude", "~/.codex",
+    "~/.reach/vault", "~/.reach/cards", "~/.docker", "~/.kube", "~/.gnupg",
+    "~/Library/Keychains", "~/Library/Application Support/Google/Chrome",
+    "~/Library/Application Support/Chromium", "~/.config/google-chrome",
+    "~/.config/chromium", "~/.mozilla", "~/.local/share/reach/profiles",
+    "/var/run/docker.sock", "/run/docker.sock", "/run/containerd/containerd.sock",
+    "/run/podman/podman.sock", "/var/run/libvirt/libvirt-sock"
+  ],
+  "disallowed_env_prefixes": [
+    "OAUTH_", "AWS_", "GOOGLE_", "GITHUB_", "OPENAI_", "ANTHROPIC_",
+    "REACH_VAULT_", "REACH_FPSS_", "SSH_", "AZURE_"
+  ],
+  "disallowed_env_keys": [
+    "REACH_VAULT_KEY", "REACH_VNC_PASSWORD", "VNC_PASSWORD", "REACH_AUTH_TOKEN",
+    "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS", "GH_TOKEN", "SSH_AUTH_SOCK"
+  ]
+}
