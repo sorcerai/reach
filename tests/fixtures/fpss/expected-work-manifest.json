@@ -1,0 +1,28 @@
+{
+  "run_id": "run-1",
+  "tenant_id": "synthetic-internal",
+  "spec_hash": "sha256:1ba925bdc0247d1f80af8e079b861eba21a428479b15ce4d139f8193e6a5e763",
+  "manifest_authority": {
+    "authority_epoch": 7,
+    "lease_id": "lease-1",
+    "task_id": "task-1",
+    "task_version": "v1"
+  },
+  "version": 1,
+  "issuer": "synthetic-planner",
+  "kid": "test-planner",
+  "issued_at": "2026-01-01T00:00:01Z",
+  "operations": [
+    "synthetic.update"
+  ],
+  "targets": [
+    "stage0-fixture"
+  ],
+  "side_effect_class": "bounded-synthetic",
+  "boundary_decision": "allow",
+  "withdrawal_required": true,
+  "termination_required": true,
+  "policy_digest": "sha256:23282261fbd32a4bceac2e792376edd72f590774878f133e88b001e0623e0038",
+  "approval_ref": "sha256:0e4d2368aef333643f65e5a8aa0167f5eb974ad4ab64dab35141b373909c40a3",
+  "sig": "bvnG_qMD8FbDA-Sg1cOlcxEdBAWFqs1RxftvJnuvBuOUnllgJfPXBsKDVsFQe9MTEg114pF1Nt6wsgGfSBJ1Dg"
+}

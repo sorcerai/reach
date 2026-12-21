@@ -21,6 +21,71 @@ pub struct ProcessSpec {
     pub ready_check: ReadyCheck,
 }
 
+fn strict_profile() -> bool {
+    std::env::var_os("REACH_EXECUTION_PROFILE").is_some_and(|profile| profile != "legacy")
+}
+
+const STRICT_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "REACH_RUN_ID",
+    "REACH_BROKER_SOCKET",
+    "REACH_EXECUTION_PROFILE",
+];
+
+/// Apply the child allowlist to PID 1 before starting the runtime.
+///
+/// # Safety
+/// Call only at single-threaded process startup, before other environment readers.
+pub unsafe fn secure_startup_environment() -> Result<()> {
+    if !strict_profile() {
+        return Ok(());
+    }
+    // unsetenv does not erase the original environment bytes in Linux procfs.
+    // Refuse startup if we cannot restrict same-UID access to that memory.
+    #[cfg(target_os = "linux")]
+    if unsafe { nix::libc::prctl(nix::libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("protect supervisor environment");
+    }
+    for (key, _) in std::env::vars_os() {
+        if !key.to_str().is_some_and(|k| STRICT_ENV.contains(&k)) {
+            // SAFETY: the caller guarantees single-threaded startup.
+            unsafe { std::env::remove_var(key) };
+        }
+    }
+    Ok(())
+}
+
+impl ProcessSpec {
+    fn child_command(&self) -> Command {
+        let mut cmd = Command::new(self.command);
+        cmd.args(&self.args);
+        let strict = strict_profile();
+        if strict {
+            cmd.env_clear();
+            for &key in STRICT_ENV {
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
+                }
+            }
+        }
+        // DISPLAY is the only per-process override in the enrolled table.
+        // Never let a spec replace host identity, transport, or profile.
+        for (key, value) in &self.env {
+            if !strict || *key == "DISPLAY" {
+                cmd.env(key, value);
+            }
+        }
+        cmd
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScreenInfo {
     pub id: u32,
@@ -206,7 +271,7 @@ impl Supervisor {
     /// boundary — but not a substitute for `-rfbauth` if that boundary
     /// ever moves.
     pub fn with_vnc_password(mut self, vnc_password: Option<String>) -> Self {
-        self.vnc_password = vnc_password;
+        self.vnc_password = if strict_profile() { None } else { vnc_password };
         self
     }
 
@@ -227,7 +292,11 @@ impl Supervisor {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(1);
-        let vnc_password = std::env::var("VNC_PASSWORD").ok().filter(|s| !s.is_empty());
+        let vnc_password = if strict_profile() {
+            None
+        } else {
+            std::env::var("VNC_PASSWORD").ok().filter(|s| !s.is_empty())
+        };
 
         Self::new(display, width, height)
             .with_screens(screens)
@@ -335,11 +404,7 @@ impl Supervisor {
     async fn spawn_process(&mut self, spec: ProcessSpec) -> Result<()> {
         tracing::info!(name = spec.name, cmd = spec.command, "starting process");
 
-        let mut cmd = Command::new(spec.command);
-        cmd.args(&spec.args);
-        for (k, v) in &spec.env {
-            cmd.env(k, v);
-        }
+        let mut cmd = spec.child_command();
 
         // Push as Starting before spawn
         let idx = self.processes.len();
@@ -515,13 +580,7 @@ impl Supervisor {
                                     "restarting process"
                                 );
 
-                                let mut cmd = Command::new(proc.spec.command);
-                                cmd.args(&proc.spec.args);
-                                for (k, v) in &proc.spec.env {
-                                    cmd.env(k, v);
-                                }
-
-                                match cmd.spawn() {
+                                match proc.spec.child_command().spawn() {
                                     Ok(new_child) => {
                                         let pid = new_child.id().unwrap_or(0);
                                         proc.state = ProcessState::Running {
@@ -592,6 +651,10 @@ impl Supervisor {
 
 /// Set root window background color so noVNC never shows pitch black.
 pub async fn set_root_background(disp: &str) {
+    // Cosmetic helpers are outside the enrolled child process table.
+    if strict_profile() {
+        return;
+    }
     let color = std::env::var("REACH_BG_COLOR").unwrap_or_else(|_| "#1e1e2e".to_string());
 
     // 1. Try xsetroot
@@ -750,6 +813,103 @@ pub fn inject_novnc_banner(vnc_html_path: &std::path::Path) -> std::io::Result<b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tier1_start_and_restart_exclude_secrets() {
+        // Isolate process-wide environment changes from parallel legacy tests.
+        const DENIED: &[&str] = &[
+            "VNC_PASSWORD",
+            "REACH_VNC_PASSWORD",
+            "REACH_VAULT_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+            "OAUTH_FIXTURE",
+            "REACH_FPSS_KEY_FILE",
+            "UNLISTED",
+        ];
+        if std::env::var_os("REACH_ENV_PROBE").is_none() {
+            let mut probe = std::process::Command::new(std::env::current_exe().unwrap());
+            probe
+                .arg("tier1_start_and_restart_exclude_secrets")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("REACH_ENV_PROBE", "1")
+                .env("REACH_EXECUTION_PROFILE", "fpss-tier1")
+                .env("REACH_RUN_ID", "fixture")
+                .env("REACH_BROKER_SOCKET", "/tmp/fixture.sock");
+            for key in DENIED {
+                probe.env(key, "inherited-marker");
+            }
+            let probe = probe.output().unwrap();
+            assert!(
+                probe.status.success(),
+                "{}",
+                String::from_utf8_lossy(&probe.stdout)
+            );
+            return;
+        }
+
+        let mut sup = Supervisor::from_env();
+        assert!(sup.process_table().iter().all(|spec| {
+            !spec
+                .args
+                .iter()
+                .any(|arg| arg == "-passwd" || arg == "inherited-marker")
+        }));
+        let mut checks = String::from(
+            r#"set -e
+            test "$DISPLAY" = :111
+            test "$REACH_EXECUTION_PROFILE" = fpss-tier1
+            test "$REACH_RUN_ID" = fixture
+            test "$REACH_BROKER_SOCKET" = /tmp/fixture.sock
+            test -z "$REACH_ENV_PROBE"
+            "#,
+        );
+        let mut env = vec![
+            ("DISPLAY", ":111".into()),
+            ("REACH_EXECUTION_PROFILE", "legacy".into()),
+        ];
+        for &key in DENIED {
+            checks.push_str(&format!("test -z \"${{{key}+x}}\"\n"));
+            env.push((key, "spec-marker".into()));
+        }
+        // Exercise the actual start_all spawn path and the crash recovery loop.
+        sup.spawn_process(ProcessSpec {
+            name: "probe".into(),
+            command: "/bin/sh",
+            args: vec!["-c".into(), checks],
+            env,
+            restart: RestartPolicy::Always {
+                max_restarts: 1,
+                backoff: Duration::ZERO,
+            },
+            depends_on: vec![],
+            ready_check: ReadyCheck::Immediate,
+        })
+        .await
+        .unwrap();
+
+        for expected in 0..=1 {
+            if expected == 1 {
+                assert_eq!(sup.check_and_restart().await.unwrap(), 1);
+            }
+            let ProcessState::Running {
+                child,
+                restart_count,
+                ..
+            } = &mut sup.processes[0].state
+            else {
+                panic!("probe was not spawned");
+            };
+            assert_eq!(*restart_count, expected);
+            assert!(
+                child.wait().await.unwrap().success(),
+                "failed probe {expected}"
+            );
+        }
+    }
 
     #[test]
     fn x11vnc_uses_password_when_env_set() {

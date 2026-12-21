@@ -7,6 +7,17 @@ use crate::docker::{
 };
 use crate::mcp::ToolResponse;
 
+pub const TIER1_DENIED: &str = "FPSS Tier 1 (fpss-tier1) denies raw desktop tools and credential delivery; use the typed broker";
+
+/// The host profile is authoritative. No guest argument can enroll a raw desktop
+/// tool. Unknown or invalid profiles also fail closed.
+pub fn raw_tools_allowed() -> bool {
+    matches!(
+        crate::fpss::ExecutionProfile::from_env(),
+        Ok(crate::fpss::ExecutionProfile::Legacy)
+    )
+}
+
 pub struct ToolContext<'a> {
     pub docker: &'a DockerClient,
     pub public_host: String,
@@ -276,6 +287,197 @@ pub fn build_scrape_command(screen: u32, payload_json: &str) -> String {
     )
 }
 
+/// Model-facing sanitized and token-compact representation of `page_text` output.
+///
+/// Strips sensitive browser `cookies` (P0 security) and drops the raw `refs`
+/// dictionary (which can span thousands of tokens). Interactive element tags
+/// like `[@e1: link "Title" ...]` remain inline in `axtree`, and their coordinates
+/// are stored in `GLOBAL_REF_TABLE` for backend resolution on `click`/`type`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct PageTextModelResponse {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matches_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elements_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axtree: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub help: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Format and sanitize raw `PageTextOutput` for model consumption according to AXI standards.
+pub fn format_page_text_response(
+    out: crate::docker::PageTextOutput,
+    requested_format: &str,
+    view_mode: &str,
+    max_lines: usize,
+    query: Option<&str>,
+) -> PageTextModelResponse {
+    let elements_count = out.refs.as_ref().map(|r| r.len());
+    let is_full = view_mode.eq_ignore_ascii_case("full");
+    let mut any_truncated = false;
+    let query_clean = query.and_then(|q| {
+        let trimmed = q.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    });
+
+    let (axtree, query_matches_axtree) = match requested_format {
+        "text" => (None, None),
+        _ => {
+            if let Some(tree) = out.axtree {
+                let lines: Vec<&str> = tree.lines().collect();
+                let (filtered_lines, match_count) = if let Some(q) = query_clean {
+                    let terms: Vec<String> = q
+                        .split_whitespace()
+                        .map(|t| t.to_lowercase())
+                        .collect();
+                    let matches: Vec<&str> = lines
+                        .iter()
+                        .copied()
+                        .filter(|line| {
+                            let lower = line.to_lowercase();
+                            terms.iter().any(|t| lower.contains(t))
+                        })
+                        .collect();
+                    let count = matches.len();
+                    (matches, Some(count))
+                } else {
+                    (lines, None)
+                };
+
+                if !is_full && filtered_lines.len() > max_lines {
+                    let preview = filtered_lines[..max_lines].join("\n");
+                    any_truncated = true;
+                    (
+                        Some(format!(
+                            "{}\n... [truncated {} lines ({} total). Pass view=\"full\" or a CSS `selector` to narrow]",
+                            preview,
+                            filtered_lines.len() - max_lines,
+                            filtered_lines.len()
+                        )),
+                        match_count,
+                    )
+                } else if filtered_lines.is_empty() && query_clean.is_some() {
+                    (
+                        Some(format!(
+                            "... [0 matching elements found for query \"{}\"]",
+                            query_clean.unwrap()
+                        )),
+                        match_count,
+                    )
+                } else {
+                    (Some(filtered_lines.join("\n")), match_count)
+                }
+            } else {
+                (None, None)
+            }
+        }
+    };
+
+    let text = match requested_format {
+        "axtree" => None,
+        _ => {
+            if let Some(txt) = out.text {
+                let lines: Vec<&str> = txt.lines().collect();
+                let filtered_lines: Vec<&str> = if let Some(q) = query_clean {
+                    let terms: Vec<String> = q
+                        .split_whitespace()
+                        .map(|t| t.to_lowercase())
+                        .collect();
+                    lines
+                        .into_iter()
+                        .filter(|line| {
+                            let lower = line.to_lowercase();
+                            terms.iter().any(|t| lower.contains(t))
+                        })
+                        .collect()
+                } else {
+                    lines
+                };
+
+                if !is_full && filtered_lines.len() > max_lines {
+                    let preview = filtered_lines[..max_lines].join("\n");
+                    any_truncated = true;
+                    Some(format!(
+                        "{}\n... [truncated {} lines ({} total). Pass view=\"full\" or a CSS `selector` to narrow]",
+                        preview,
+                        filtered_lines.len() - max_lines,
+                        filtered_lines.len()
+                    ))
+                } else {
+                    Some(filtered_lines.join("\n"))
+                }
+            } else {
+                None
+            }
+        }
+    };
+
+    // Extract deterministic help hints based on visible element refs
+    let mut help_hints = Vec::new();
+    if let Some(ref tree_content) = axtree {
+        let mut refs_found = Vec::new();
+        for word in tree_content.split_whitespace() {
+            if let Some(pos) = word.find("@e") {
+                let clean: String = word[pos..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '@')
+                    .collect();
+                if clean.len() >= 3 && !refs_found.contains(&clean) {
+                    refs_found.push(clean);
+                    if refs_found.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        if !refs_found.is_empty() {
+            help_hints.push(format!("Run click(ref=\"{}\")", refs_found[0]));
+            if refs_found.len() > 1 {
+                help_hints.push(format!(
+                    "Run type(ref=\"{}\", text=\"...\", submit=true)",
+                    refs_found[1]
+                ));
+            }
+        }
+    }
+
+    PageTextModelResponse {
+        status: out.status,
+        url: out.url,
+        title: out.title,
+        query: query_clean.map(|s| s.to_string()),
+        matches_count: query_matches_axtree,
+        elements_count,
+        axtree,
+        text,
+        help: if !help_hints.is_empty() {
+            Some(help_hints)
+        } else {
+            None
+        },
+        truncated: if any_truncated { Some(true) } else { None },
+        message: out.message,
+    }
+}
+
 /// Returns whether a tool performs active work on a screen.
 pub fn is_active_tool(tool: &str) -> bool {
     matches!(
@@ -298,6 +500,9 @@ pub async fn dispatch(
     args: &serde_json::Value,
     target: &str,
 ) -> ToolResponse {
+    if !raw_tools_allowed() {
+        return ToolResponse::error(TIER1_DENIED);
+    }
     let screen = screen_for(args);
     let display = display_for(screen);
 
@@ -376,6 +581,7 @@ pub async fn dispatch(
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let reference = args.get("ref").and_then(|v| v.as_str());
             let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+            let submit = args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
 
             if let Some(ref_str) = reference {
                 match crate::refs::resolve_ref(target, screen, ref_str) {
@@ -396,6 +602,9 @@ pub async fn dispatch(
                             " && xdotool type -- '{}'",
                             text.replace('\'', "'\\''")
                         ));
+                        if submit {
+                            script.push_str(" && xdotool key Return");
+                        }
                         sh(ctx, target, screen, &script).await
                     }
                     None => ToolResponse::error(format!(
@@ -411,6 +620,9 @@ pub async fn dispatch(
                     "xdotool type -- '{}'",
                     text.replace('\'', "'\\''")
                 ));
+                if submit {
+                    script.push_str(" && xdotool key Return");
+                }
                 sh(ctx, target, screen, &script).await
             }
         }
@@ -435,6 +647,10 @@ pub async fn dispatch(
                 .get("url")
                 .and_then(|v| v.as_str())
                 .unwrap_or("about:blank");
+            let snapshot = args
+                .get("snapshot")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let (profile_name, is_ephemeral) = resolve_profile_name(args, screen);
             let profile_dir = if is_ephemeral {
                 profile_name.clone()
@@ -455,13 +671,67 @@ pub async fn dispatch(
             };
 
             let cdp_port = 9222 + screen as u16;
-            sh(
-                ctx,
-                target,
-                screen,
-                &browse_command_full(url, &profile_dir, hydrated_json.as_deref(), Some(cdp_port)),
-            )
-            .await
+            let launch_cmd =
+                browse_command_full(url, &profile_dir, hydrated_json.as_deref(), Some(cdp_port));
+            let sh_resp = sh(ctx, target, screen, &launch_cmd).await;
+            if sh_resp.is_error || !snapshot {
+                return sh_resp;
+            }
+
+            // Inline snapshot requested: wait briefly and extract compact AXTree
+            let query = args.get("query").and_then(|v| v.as_str());
+            let requested_format = args
+                .get("format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("axtree");
+            let view_mode = args
+                .get("view")
+                .and_then(|v| v.as_str())
+                .unwrap_or("compact");
+            let max_lines = args
+                .get("max_lines")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(200);
+            let opts = PageTextOptions {
+                url: url.to_string(),
+                wait_for: args
+                    .get("wait_for")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                selector: args
+                    .get("selector")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                format: Some(requested_format.to_string()),
+                timeout_ms: args
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(15_000),
+                user_data_dir: Some(profile_dir),
+                display: Some(display.clone()),
+                hydrated_cookies: None,
+            };
+            match ctx.docker.page_text(target, &opts).await {
+                Ok(out) => {
+                    if let Some(map) = &out.refs {
+                        crate::refs::global_ref_table().set_refs(target, screen, map.clone());
+                        crate::refs::save_refs_to_disk(target, screen, map);
+                    }
+                    let resp = format_page_text_response(
+                        out,
+                        requested_format,
+                        view_mode,
+                        max_lines,
+                        query,
+                    );
+                    match serde_json::to_string_pretty(&resp) {
+                        Ok(s) => ToolResponse::text(s),
+                        Err(_) => sh_resp,
+                    }
+                }
+                Err(_) => sh_resp,
+            }
         }
         "scrape" => {
             let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
@@ -530,6 +800,24 @@ pub async fn dispatch(
                 None
             };
 
+            let requested_format = args
+                .get("format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("both");
+
+            let view_mode = args
+                .get("view")
+                .and_then(|v| v.as_str())
+                .unwrap_or("compact");
+
+            let max_lines = args
+                .get("max_lines")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(200);
+
+            let query = args.get("query").and_then(|v| v.as_str());
+
             let opts = PageTextOptions {
                 url,
                 wait_for: args
@@ -540,10 +828,7 @@ pub async fn dispatch(
                     .get("selector")
                     .and_then(|v| v.as_str())
                     .map(str::to_string),
-                format: args
-                    .get("format")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
+                format: Some(requested_format.to_string()),
                 timeout_ms: args
                     .get("timeout_ms")
                     .and_then(|v| v.as_u64())
@@ -563,7 +848,14 @@ pub async fn dispatch(
                             let _ = jars_svc.dump_cookies_to_jars(&out.cookies, &declared_jars);
                         }
                     }
-                    match serde_json::to_string_pretty(&out) {
+                    let resp = format_page_text_response(
+                        out,
+                        requested_format,
+                        view_mode,
+                        max_lines,
+                        query,
+                    );
+                    match serde_json::to_string_pretty(&resp) {
                         Ok(s) => ToolResponse::text(s),
                         Err(e) => ToolResponse::error(e.to_string()),
                     }
@@ -1096,5 +1388,162 @@ mod tests {
             text.contains("playwright_eval: failed to inspect sandbox 'nonexistent-sandbox-r1'"),
             "unexpected error: {text}"
         );
+    }
+
+    #[test]
+    fn test_format_page_text_strips_cookies_and_raw_refs() {
+        let mut refs = std::collections::HashMap::new();
+        refs.insert(
+            "e1".to_string(),
+            crate::refs::ElementRef {
+                r#ref: "e1".into(),
+                role: "button".into(),
+                name: "Submit".into(),
+                value: None,
+                selector: None,
+                point: Some([10.0, 20.0]),
+                box_bounds: Some([0.0, 0.0, 50.0, 20.0]),
+                focused: false,
+                disabled: false,
+            },
+        );
+
+        let out = crate::docker::PageTextOutput {
+            status: "ok".into(),
+            text: Some("Page body text".into()),
+            axtree: Some("[@e1: button \"Submit\" x=0 y=0 w=50 h=20]".into()),
+            refs: Some(refs),
+            url: Some("https://example.com".into()),
+            title: Some("Example".into()),
+            message: None,
+            cookies: vec![crate::profile::Cookie {
+                name: "session_token".into(),
+                value: "super_secret_123".into(),
+                domain: "example.com".into(),
+                path: "/".into(),
+                http_only: Some(true),
+                secure: Some(true),
+                ..Default::default()
+            }],
+        };
+
+        let resp = format_page_text_response(out, "both", "compact", 200, None);
+        assert_eq!(resp.status, "ok");
+        assert_eq!(resp.elements_count, Some(1));
+        assert!(resp.axtree.is_some());
+        assert!(resp.text.is_some());
+        assert_eq!(resp.truncated, None);
+
+        let json = serde_json::to_string(&resp).unwrap();
+        // Zero cookies and zero raw coordinates in model response
+        assert!(!json.contains("session_token"));
+        assert!(!json.contains("super_secret_123"));
+        assert!(!json.contains("box_bounds"));
+        assert!(!json.contains("\"refs\":"));
+    }
+
+    #[test]
+    fn test_format_page_text_formats() {
+        let make_out = || crate::docker::PageTextOutput {
+            status: "ok".into(),
+            text: Some("Visible text".into()),
+            axtree: Some("[heading \"Title\"]".into()),
+            refs: None,
+            url: Some("https://example.com".into()),
+            title: Some("Example".into()),
+            message: None,
+            cookies: vec![],
+        };
+
+        let resp_axtree = format_page_text_response(make_out(), "axtree", "compact", 200, None);
+        assert!(resp_axtree.axtree.is_some());
+        assert!(resp_axtree.text.is_none());
+
+        let resp_text = format_page_text_response(make_out(), "text", "compact", 200, None);
+        assert!(resp_text.axtree.is_none());
+        assert!(resp_text.text.is_some());
+
+        let resp_both = format_page_text_response(make_out(), "both", "compact", 200, None);
+        assert!(resp_both.axtree.is_some());
+        assert!(resp_both.text.is_some());
+    }
+
+    #[test]
+    fn test_format_page_text_truncation_compact_vs_full() {
+        let long_tree = (1..=300)
+            .map(|i| format!("[@e{i}: link \"Link {i}\"]"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let out1 = crate::docker::PageTextOutput {
+            status: "ok".into(),
+            text: None,
+            axtree: Some(long_tree.clone()),
+            refs: None,
+            url: Some("https://example.com".into()),
+            title: Some("Example".into()),
+            message: None,
+            cookies: vec![],
+        };
+
+        let compact_resp = format_page_text_response(out1, "axtree", "compact", 50, None);
+        assert_eq!(compact_resp.truncated, Some(true));
+        let tree_str = compact_resp.axtree.unwrap();
+        assert!(tree_str.contains("truncated 250 lines (300 total)"));
+        assert!(tree_str.contains("view=\"full\""));
+
+        let out2 = crate::docker::PageTextOutput {
+            status: "ok".into(),
+            text: None,
+            axtree: Some(long_tree),
+            refs: None,
+            url: Some("https://example.com".into()),
+            title: Some("Example".into()),
+            message: None,
+            cookies: vec![],
+        };
+
+        let full_resp = format_page_text_response(out2, "axtree", "full", 50, None);
+        assert_eq!(full_resp.truncated, None);
+        let tree_full = full_resp.axtree.unwrap();
+        assert_eq!(tree_full.lines().count(), 300);
+    }
+
+    #[test]
+    fn test_format_page_text_query_filtering_and_help_hints() {
+        let tree = "\
+[@e1: button \"Sign in\"]\n\
+[@e2: link \"Help & FAQs\"]\n\
+[@e3: textbox \"Search items\"]\n\
+[@e4: button \"Add Ground Beef to cart\"]";
+
+        let out = crate::docker::PageTextOutput {
+            status: "ok".into(),
+            text: Some("Sign in\nHelp & FAQs\nSearch items\nAdd Ground Beef to cart".into()),
+            axtree: Some(tree.into()),
+            refs: None,
+            url: Some("https://example.com".into()),
+            title: Some("Example".into()),
+            message: None,
+            cookies: vec![],
+        };
+
+        // Query matching "beef ground"
+        let filtered = format_page_text_response(out.clone(), "axtree", "compact", 50, Some("beef ground"));
+        assert_eq!(filtered.query.as_deref(), Some("beef ground"));
+        assert_eq!(filtered.matches_count, Some(1));
+        let axtree_content = filtered.axtree.unwrap();
+        assert!(axtree_content.contains("@e4: button \"Add Ground Beef to cart\""));
+        assert!(!axtree_content.contains("@e1: button \"Sign in\""));
+
+        // Contextual help generated from the filtered ref @e4
+        let help = filtered.help.expect("expected help hints");
+        assert_eq!(help.len(), 1);
+        assert_eq!(help[0], "Run click(ref=\"@e4\")");
+
+        // Query with no match
+        let nomatch = format_page_text_response(out, "axtree", "compact", 50, Some("nonexistent_item"));
+        assert_eq!(nomatch.matches_count, Some(0));
+        assert!(nomatch.axtree.unwrap().contains("0 matching elements found"));
     }
 }

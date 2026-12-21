@@ -1,0 +1,46 @@
+{
+  "keys": {
+    "test-flagship": {
+      "role": "flagship",
+      "identity": "synthetic-flagship",
+      "public_key": "Yj5i-hZzgb1JVNLMHbun4OhceG6sfo82MPM6ofbQse0",
+      "valid_from": "2025-01-01T00:00:00Z",
+      "valid_until": "2030-01-01T00:00:00Z"
+    },
+    "test-planner": {
+      "role": "planner",
+      "identity": "synthetic-planner",
+      "public_key": "epmp5bN8qRwlofTieSb0fiMSJmCgxO1xB-h0AtsSEL0",
+      "valid_from": "2025-01-01T00:00:00Z",
+      "valid_until": "2030-01-01T00:00:00Z"
+    },
+    "test-approver": {
+      "role": "approver",
+      "identity": "synthetic-approver",
+      "public_key": "MRCEJIJuavB9S5AtfnwE_FhWWOOzgKp1PnwK1GGD06g",
+      "valid_from": "2025-01-01T00:00:00Z",
+      "valid_until": "2030-01-01T00:00:00Z"
+    },
+    "test-vigil": {
+      "role": "vigil",
+      "identity": "synthetic-vigil",
+      "public_key": "2QH5zPI33L54M86U14D6Jf7PgrXZO6ur65NEAOdqRvk",
+      "valid_from": "2025-01-01T00:00:00Z",
+      "valid_until": "2030-01-01T00:00:00Z"
+    },
+    "test-witness": {
+      "role": "witness",
+      "identity": "synthetic-witness",
+      "public_key": "wLD4TDvqRSizlgeeaIOLs16byQQ8E5yNPvlp2hrqd_M",
+      "valid_from": "2025-01-01T00:00:00Z",
+      "valid_until": "2030-01-01T00:00:00Z"
+    },
+    "test-recorder": {
+      "role": "recorder",
+      "identity": "synthetic-recorder",
+      "public_key": "XgZFDhZ_rpaqisWdEOKdu7JDAV_0HZx7k28fkehZ_so",
+      "valid_from": "2025-01-01T00:00:00Z",
+      "valid_until": "2030-01-01T00:00:00Z"
+    }
+  }
+}

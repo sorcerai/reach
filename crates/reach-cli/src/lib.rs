@@ -2,6 +2,7 @@ pub mod agent;
 pub mod config;
 pub mod docker;
 pub mod drive;
+pub mod fpss;
 pub mod mcp;
 pub mod profile;
 pub mod refs;

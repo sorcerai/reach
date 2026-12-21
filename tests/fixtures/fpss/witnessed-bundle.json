@@ -1,0 +1,387 @@
+[
+  {
+    "signed_receipt": {
+      "receipt": {
+        "run_id": "run-1",
+        "tenant_id": "synthetic-internal",
+        "spec_hash": "sha256:1ba925bdc0247d1f80af8e079b861eba21a428479b15ce4d139f8193e6a5e763",
+        "version": 1,
+        "seq": 0,
+        "prev_hash": "sha256:1bdfd1f8e1a4c014c1c27d71809b3c5ca37e0b525a6dcdd386e4159916af6b78",
+        "occurred_at": "2026-01-01T00:00:02Z",
+        "event": "run.admitted",
+        "side_effect_class": "bounded-synthetic",
+        "idempotency_key": "event-0",
+        "evidence_digest": "sha256:2764a41a24b8da88d19c46d7b369f56c2bcb14e93d8d8cd7282fa69e12eb6cdc",
+        "vigil_kid": "test-vigil"
+      },
+      "vigil_sig": "gy78jggMuyMHKSpeLEUeUUcKvfH6iK6QhLjoWTkV12QlIISNVlSujQtbvaoV56hXSS3q-9CfwAr9daHiGijWBQ"
+    },
+    "witness_ack": {
+      "run_id": "run-1",
+      "tenant_id": "synthetic-internal",
+      "witness_id": "synthetic-witness",
+      "kid": "test-witness",
+      "seq": 0,
+      "receipt_hash": "sha256:461cdf44b43900aec0645efe4209db97a63e0d2c3903ee653e5d6ce1135be2ec",
+      "bundle_digest": "sha256:78dfd6868e74308b2e4d1684a752fd6b7f34019c5da6564115411d030fb7133e",
+      "durable_at": "2026-01-01T00:00:03Z",
+      "sig": "ihRciH1vKTQeTlYW-68bPWDZtyWwHB7UGju1MVAiSVSh2scUWPf7HFoaygo1WIGTV0ZGfoyK3RSFXfSWZDvoBw"
+    },
+    "evidence_bundle": {
+      "run_envelope": {
+        "claims": {
+          "run_id": "run-1",
+          "tenant_id": "synthetic-internal",
+          "spec_hash": "sha256:1ba925bdc0247d1f80af8e079b861eba21a428479b15ce4d139f8193e6a5e763",
+          "iss": "synthetic-flagship",
+          "kid": "test-flagship",
+          "principal": "stage0-workload",
+          "model": {
+            "provider": "synthetic",
+            "name": "fixture",
+            "version": "v1"
+          },
+          "allowed_tools": [
+            "synthetic.update"
+          ],
+          "side_effect_class": "bounded-synthetic",
+          "iat": "2026-01-01T00:00:00Z",
+          "exp": "2026-01-01T00:25:00Z",
+          "jti": "grant-1"
+        },
+        "sig": "JWDUlV3tylnpj67MegEXAQkn3N01WiQXAzlbzYU-bLSMQwvmoWnXYsZDZayv7MuwXS2xNlHLhUIz9NCcVXjRCA"
+      },
+      "execution_spec": {
+        "containment_evidence_ref": "sha256:9654c9e7fd60325b2111b939767a4be75497bb3f4715012932caf8e8a7073748",
+        "instance_name": "stage0",
+        "manifest_authority": {
+          "authority_epoch": 7,
+          "lease_id": "lease-1",
+          "task_id": "task-1",
+          "task_version": "v1"
+        }
+      },
+      "key_history": "sha256:6b14f4f186a38cc54c533754555ea955c0603cbadd2da8dedb2db7e41486d21c"
+    }
+  },
+  {
+    "signed_receipt": {
+      "receipt": {
+        "run_id": "run-1",
+        "tenant_id": "synthetic-internal",
+        "spec_hash": "sha256:1ba925bdc0247d1f80af8e079b861eba21a428479b15ce4d139f8193e6a5e763",
+        "version": 1,
+        "seq": 1,
+        "prev_hash": "sha256:461cdf44b43900aec0645efe4209db97a63e0d2c3903ee653e5d6ce1135be2ec",
+        "occurred_at": "2026-01-01T00:00:05Z",
+        "event": "containment.verified",
+        "side_effect_class": "bounded-synthetic",
+        "idempotency_key": "event-1",
+        "evidence_digest": "sha256:a1c5228ee4e563d9fbfd5dffb22bd1adc1df616ac465a1061128c38a63c396a7",
+        "vigil_kid": "test-vigil"
+      },
+      "vigil_sig": "6dVlgBE1kEp1nMlQVdDDjF-L3fDUPOBiwokn2VHNq60A7YBYSHTAAW6AWHGgI82rF_Svz_Nob2pm-ZvuO47EAg"
+    },
+    "witness_ack": {
+      "run_id": "run-1",
+      "tenant_id": "synthetic-internal",
+      "witness_id": "synthetic-witness",
+      "kid": "test-witness",
+      "seq": 1,
+      "receipt_hash": "sha256:d60b5cfe851545aee350694feaf93119b8af7a7d95710b7a6d54ec483c9d6972",
+      "bundle_digest": "sha256:8e1267d64eaea8c45c3f6718fc9d3c4b9febf31c9ef5c29cf628a8038993a0da",
+      "durable_at": "2026-01-01T00:00:06Z",
+      "sig": "MuHMZSogUB6p_5djqmGZHAr2C0m5lN-N9kwKu11I9Wam3thpc3rmDIC13YZtIscTPe6to8qNH0dasJncP58cAw"
+    },
+    "evidence_bundle": {
+      "containment": {
+        "network": "none",
+        "host_enforced": true,
+        "mounts_enforced": true,
+        "backend": "docker-isolated",
+        "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "egress": {
+          "allowed_destinations": [],
+          "default_policy": "deny",
+          "dns_enforced": true,
+          "ipv4_enforced": true,
+          "ipv6_enforced": true
+        },
+        "expires_at": "2099-01-01T00:00:00Z",
+        "host_integration_disabled": true
+      },
+      "policy": {
+        "operation": "synthetic.update",
+        "target": "stage0-fixture",
+        "tier": "YELLOW",
+        "require_witness": true
+      }
+    }
+  },
+  {
+    "signed_receipt": {
+      "receipt": {
+        "run_id": "run-1",
+        "tenant_id": "synthetic-internal",
+        "spec_hash": "sha256:1ba925bdc0247d1f80af8e079b861eba21a428479b15ce4d139f8193e6a5e763",
+        "version": 1,
+        "seq": 2,
+        "prev_hash": "sha256:d60b5cfe851545aee350694feaf93119b8af7a7d95710b7a6d54ec483c9d6972",
+        "occurred_at": "2026-01-01T00:00:08Z",
+        "event": "work_manifest.witnessed",
+        "side_effect_class": "bounded-synthetic",
+        "idempotency_key": "event-2",
+        "evidence_digest": "sha256:60228b0f09b270b8b000722e45a89a7d660ec1745a2a01bc5056cf379fb9953e",
+        "vigil_kid": "test-vigil"
+      },
+      "vigil_sig": "RU_87XTFK3IJpLHj_klH3Wk6ezybK1G3wcCDsm-Ys5Ol2YgqOYfOmQYSNdUmfxp5uSTVCEIgocmirGuptUeRDw"
+    },
+    "witness_ack": {
+      "run_id": "run-1",
+      "tenant_id": "synthetic-internal",
+      "witness_id": "synthetic-witness",
+      "kid": "test-witness",
+      "seq": 2,
+      "receipt_hash": "sha256:02dc902054ce6758ecb32f922989c894c7d7c13a4bba09ac3ad050888960c7ff",
+      "bundle_digest": "sha256:26ba31974fdd0764ab431e922d571c358d04e8848b0f971c583786e16e9f0c48",
+      "durable_at": "2026-01-01T00:00:09Z",
+      "sig": "My14ha7oiEx5P7cpqviymSnV3GiD2aEMOTFxAUYmbXdf7CMS2uW-VrGx7ZZ8lj-rzNN6ekalBDTftqJNHzefCA"
+    },
+    "evidence_bundle": {
+      "expected_work_manifest": {
+        "run_id": "run-1",
+        "tenant_id": "synthetic-internal",
+        "spec_hash": "sha256:1ba925bdc0247d1f80af8e079b861eba21a428479b15ce4d139f8193e6a5e763",
+        "manifest_authority": {
+          "authority_epoch": 7,
+          "lease_id": "lease-1",
+          "task_id": "task-1",
+          "task_version": "v1"
+        },
+        "version": 1,
+        "issuer": "synthetic-planner",
+        "kid": "test-planner",
+        "issued_at": "2026-01-01T00:00:01Z",
+        "operations": [
+          "synthetic.update"
+        ],
+        "targets": [
+          "stage0-fixture"
+        ],
+        "side_effect_class": "bounded-synthetic",
+        "boundary_decision": "allow",
+        "withdrawal_required": true,
+        "termination_required": true,
+        "policy_digest": "sha256:23282261fbd32a4bceac2e792376edd72f590774878f133e88b001e0623e0038",
+        "approval_ref": "sha256:0e4d2368aef333643f65e5a8aa0167f5eb974ad4ab64dab35141b373909c40a3",
+        "sig": "bvnG_qMD8FbDA-Sg1cOlcxEdBAWFqs1RxftvJnuvBuOUnllgJfPXBsKDVsFQe9MTEg114pF1Nt6wsgGfSBJ1Dg"
+      },
+      "approval": {
+        "run_id": "run-1",
+        "tenant_id": "synthetic-internal",
+        "authority_epoch": 7,
+        "lease_id": "lease-1",
+        "task_id": "task-1",
+        "task_version": "v1",
+        "approval_id": "approval-1",
+        "approver": "synthetic-approver",
+        "signer_kid": "test-approver",
+        "action": "synthetic.update",
+        "target": "stage0-fixture",
+        "content_sha256": "sha256:03d150cc1f7df6e9bc631e226979f39aab3173265ad29230e4ea0f96a69b36aa",
+        "base_rev": "rev-17",
+        "tier": "YELLOW",
+        "expires_at": "2026-01-01T00:25:00Z",
+        "nonce": "nonce-1",
+        "sig": "ovFU_TIzaFba43xpw8uqj-Y7qcIfxF4Ylmo01AcL7Gicva41-Bv7YOcObd9CG50b8KFdnXqds25ZlA68SgH7DQ"
+      }
+    }
+  },
+  {
+    "signed_receipt": {
+      "receipt": {
+        "run_id": "run-1",
+        "tenant_id": "synthetic-internal",
+        "spec_hash": "sha256:1ba925bdc0247d1f80af8e079b861eba21a428479b15ce4d139f8193e6a5e763",
+        "version": 1,
+        "seq": 3,
+        "prev_hash": "sha256:02dc902054ce6758ecb32f922989c894c7d7c13a4bba09ac3ad050888960c7ff",
+        "occurred_at": "2026-01-01T00:00:11Z",
+        "event": "run.activated",
+        "side_effect_class": "bounded-synthetic",
+        "idempotency_key": "event-3",
+        "evidence_digest": "sha256:09ada0268b9406990830f579a2dd24f43c1da3ad2dd7c304e3fac319d0134e0e",
+        "vigil_kid": "test-vigil"
+      },
+      "vigil_sig": "cWqo6XNpg8SAS4NHAoaBWKSt3rIFli4UipEJr2HFdWLu20io--z2AK3kqguvykykpBlJN9F1x1g1wpo3y0GuBw"
+    },
+    "witness_ack": {
+      "run_id": "run-1",
+      "tenant_id": "synthetic-internal",
+      "witness_id": "synthetic-witness",
+      "kid": "test-witness",
+      "seq": 3,
+      "receipt_hash": "sha256:97b4b7806a889387b05ad6d3b66a2ff13ad9fff2affbe23f023c47128384a65a",
+      "bundle_digest": "sha256:6a20b7655bb71004267db21a4f16aa7576acd6ab202209ed9d2ccd8ee04ccd08",
+      "durable_at": "2026-01-01T00:00:12Z",
+      "sig": "oaMip1J7AuKc2pKbIIRWpo7rvCibW8jHvAIrzA9vJkPkyrNNE0iq4RY6QXCwRmugJ9HWGH9YZwW6fHNz4ExtBA"
+    },
+    "evidence_bundle": {
+      "jti": "grant-1"
+    }
+  },
+  {
+    "signed_receipt": {
+      "receipt": {
+        "run_id": "run-1",
+        "tenant_id": "synthetic-internal",
+        "spec_hash": "sha256:1ba925bdc0247d1f80af8e079b861eba21a428479b15ce4d139f8193e6a5e763",
+        "version": 1,
+        "seq": 4,
+        "prev_hash": "sha256:97b4b7806a889387b05ad6d3b66a2ff13ad9fff2affbe23f023c47128384a65a",
+        "occurred_at": "2026-01-01T00:00:14Z",
+        "event": "effect.intent",
+        "side_effect_class": "bounded-synthetic",
+        "idempotency_key": "operation-1",
+        "evidence_digest": "sha256:8d6cd764aee45543ebccac3f51d6769e3561dcc5063633d31d95ea5cc6be60ec",
+        "vigil_kid": "test-vigil"
+      },
+      "vigil_sig": "FNMcZwf4akNaE-O9NuD0U8kiVQjvLrhitiVpJxWnwttLbm-F53zYd0IICrxSlM5oEAfCN_ZsK-fv1cgqR9oQAQ"
+    },
+    "witness_ack": {
+      "run_id": "run-1",
+      "tenant_id": "synthetic-internal",
+      "witness_id": "synthetic-witness",
+      "kid": "test-witness",
+      "seq": 4,
+      "receipt_hash": "sha256:0793f392a90ef83da39eefb7ad97e5b50a61072dfae5276c01ddaa1c5c519662",
+      "bundle_digest": "sha256:ae8549cdffaf0c9eef9c9b7f1b333206664070065abd52fe9889bf7becc17be9",
+      "durable_at": "2026-01-01T00:00:15Z",
+      "sig": "T3k5WzqS-OieXW8YBrxefbMtZYZFziDebz93GkILeFYP0-GmwIADfz6NrbvOLnoSUEOJ64eCq_8UO6cKxFx7Dw"
+    },
+    "evidence_bundle": {
+      "approval_id": "approval-1",
+      "operation_digest": "sha256:f8caa04470054a20c8969c94d6411660c7942b5c33b3ce4ac3bfd6d828db573c",
+      "base_rev": "rev-17",
+      "manifest_authority": {
+        "authority_epoch": 7,
+        "lease_id": "lease-1",
+        "task_id": "task-1",
+        "task_version": "v1"
+      }
+    }
+  },
+  {
+    "signed_receipt": {
+      "receipt": {
+        "run_id": "run-1",
+        "tenant_id": "synthetic-internal",
+        "spec_hash": "sha256:1ba925bdc0247d1f80af8e079b861eba21a428479b15ce4d139f8193e6a5e763",
+        "version": 1,
+        "seq": 5,
+        "prev_hash": "sha256:0793f392a90ef83da39eefb7ad97e5b50a61072dfae5276c01ddaa1c5c519662",
+        "occurred_at": "2026-01-01T00:00:17Z",
+        "event": "effect.committed",
+        "side_effect_class": "bounded-synthetic",
+        "idempotency_key": "operation-1",
+        "evidence_digest": "sha256:8adf6e2ffb2868d8db9f3ffc572015a599d54297ef4d0be12b2879d62289b3be",
+        "vigil_kid": "test-vigil"
+      },
+      "vigil_sig": "Zoe_KSEGQneWG_gw9y484EPRW4hMaJukESsmtBwJHv9jf4IMS0wF_Y04_C43wdTiYB93jS8Y0mlX2EeBdARnAQ"
+    },
+    "witness_ack": {
+      "run_id": "run-1",
+      "tenant_id": "synthetic-internal",
+      "witness_id": "synthetic-witness",
+      "kid": "test-witness",
+      "seq": 5,
+      "receipt_hash": "sha256:916202bbf2f83f668527da7f1d3c3b962ced7f53865b0103000382f6adcdc2a3",
+      "bundle_digest": "sha256:860464815876497835a6ea69ea342ede08c22869181871942b41a8d904203dd8",
+      "durable_at": "2026-01-01T00:00:18Z",
+      "sig": "HuQS7KlTfo88Ji5S34i0QjTWL5jWW1qbJXXOMFZoT30t1vSoI4GnUiMz_HB2s4NVTPoMO5thdLZBlKdAfAsoAw"
+    },
+    "evidence_bundle": {
+      "approval_id": "approval-1",
+      "operation_digest": "sha256:f8caa04470054a20c8969c94d6411660c7942b5c33b3ce4ac3bfd6d828db573c",
+      "base_rev": "rev-17",
+      "manifest_authority": {
+        "authority_epoch": 7,
+        "lease_id": "lease-1",
+        "task_id": "task-1",
+        "task_version": "v1"
+      },
+      "destination_rev": "rev-18",
+      "owner": "stage0-workload",
+      "lease_expires_at": "2026-01-01T00:25:00Z",
+      "held": false,
+      "withdrawn": false
+    }
+  },
+  {
+    "signed_receipt": {
+      "receipt": {
+        "run_id": "run-1",
+        "tenant_id": "synthetic-internal",
+        "spec_hash": "sha256:1ba925bdc0247d1f80af8e079b861eba21a428479b15ce4d139f8193e6a5e763",
+        "version": 1,
+        "seq": 6,
+        "prev_hash": "sha256:916202bbf2f83f668527da7f1d3c3b962ced7f53865b0103000382f6adcdc2a3",
+        "occurred_at": "2026-01-01T00:00:20Z",
+        "event": "grant.revoked",
+        "side_effect_class": "bounded-synthetic",
+        "idempotency_key": "event-6",
+        "evidence_digest": "sha256:5a1a48aca8ad7bab8cdcc54044b589e560a8efe691d4ba8fe0731a41847e2988",
+        "vigil_kid": "test-vigil"
+      },
+      "vigil_sig": "AAPSvsDfSf5hDAHF4ClGHbqpuCvfZCQSAwYuVBAl9LPfmZr59E2qRD40xKz50MWoQo8gzp6V05wSOhDCD-BzDg"
+    },
+    "witness_ack": {
+      "run_id": "run-1",
+      "tenant_id": "synthetic-internal",
+      "witness_id": "synthetic-witness",
+      "kid": "test-witness",
+      "seq": 6,
+      "receipt_hash": "sha256:bdafe97ccd2bf8d4f0c7dee0012283f9c57263986f37b36b9b1b00969dbbf5dd",
+      "bundle_digest": "sha256:238edd50d6bc1b080f4c92c3cf8a7c1a8ac3793344ebbed3517b1e85f028191d",
+      "durable_at": "2026-01-01T00:00:21Z",
+      "sig": "IMr60kC4BtwaRrFXIl4uiTPgCTJWnR8S_UuQvszWHrUHYXBoDwIxV0BMNpNSp5OwbEvPagyrCn3dx73I5XmADw"
+    },
+    "evidence_bundle": {
+      "reason": "destroy"
+    }
+  },
+  {
+    "signed_receipt": {
+      "receipt": {
+        "run_id": "run-1",
+        "tenant_id": "synthetic-internal",
+        "spec_hash": "sha256:1ba925bdc0247d1f80af8e079b861eba21a428479b15ce4d139f8193e6a5e763",
+        "version": 1,
+        "seq": 7,
+        "prev_hash": "sha256:bdafe97ccd2bf8d4f0c7dee0012283f9c57263986f37b36b9b1b00969dbbf5dd",
+        "occurred_at": "2026-01-01T00:00:23Z",
+        "event": "run.terminated",
+        "side_effect_class": "bounded-synthetic",
+        "idempotency_key": "event-7",
+        "evidence_digest": "sha256:5a1a48aca8ad7bab8cdcc54044b589e560a8efe691d4ba8fe0731a41847e2988",
+        "vigil_kid": "test-vigil"
+      },
+      "vigil_sig": "0GRn0D9kdL0sY6j2j6YzlEVoOj0NZGzX5jlNSpkfKdxvSGgcneT_7NbGj_qmhZ-zzPtOgNmIwCDlJpKD8rs5Bw"
+    },
+    "witness_ack": {
+      "run_id": "run-1",
+      "tenant_id": "synthetic-internal",
+      "witness_id": "synthetic-witness",
+      "kid": "test-witness",
+      "seq": 7,
+      "receipt_hash": "sha256:bbbf5136c47edd4df4ac20cd8ada47b6130741e6911092a0c2a94d1011bec84f",
+      "bundle_digest": "sha256:f42fe60ccabd8708fa6448b0aa9db8d23e71aeb8d5dbbdd4d067dcd00eaec03b",
+      "durable_at": "2026-01-01T00:00:24Z",
+      "sig": "SBg6Cl9ip24c_6rYcuXdWODvJ7dzW5O3iuQ9M_3unbH3DZH6W2wzYsOD4_rvBZM7DSQj6zIKMQw4d5fINrq4Ag"
+    },
+    "evidence_bundle": {
+      "reason": "destroy"
+    }
+  }
+]

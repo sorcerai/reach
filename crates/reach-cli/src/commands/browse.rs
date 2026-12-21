@@ -36,6 +36,11 @@ pub struct BrowseArgs {
 }
 
 pub async fn run(args: BrowseArgs) -> anyhow::Result<()> {
+    // Even the default profile can contain authenticated browser state.
+    anyhow::ensure!(
+        reach_cli::tools::raw_tools_allowed(),
+        reach_cli::tools::TIER1_DENIED
+    );
     let cfg = ReachConfig::load();
     let docker = DockerClient::new(cfg.docker.socket_path())?;
 

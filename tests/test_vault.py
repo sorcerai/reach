@@ -340,3 +340,41 @@ def test_cli_set_get_totp_list_delete(tmp_path: Path, capsys: pytest.CaptureFixt
     assert ret == 0
     captured = capsys.readouterr()
     assert json.loads(captured.out)["deleted"] is True
+
+
+@pytest.mark.parametrize("args", [
+    ["inject", "0", "fixture.invalid", "--no-totp"],
+    ["login", "0", "fixture.invalid"],
+    ["totp", "fixture.invalid"],
+    ["get", "fixture.invalid", "--reveal"],
+])
+def test_tier1_denies_raw_delivery(monkeypatch, capsys, args):
+    monkeypatch.setenv("REACH_EXECUTION_PROFILE", "fpss-tier1")
+    assert main(args) == 3
+    output = capsys.readouterr()
+    assert not output.out
+    assert json.loads(output.err) == {"error": "FPSS_TIER1_VAULT_DENIED"}
+
+
+def test_tier1_denies_direct_injection_before_lookup(monkeypatch):
+    monkeypatch.setenv("REACH_EXECUTION_PROFILE", "fpss-tier1")
+    vault = ReachVault()
+    lookup = MagicMock()
+    monkeypatch.setattr(vault, "get", lookup)
+    dispatch = MagicMock()
+    with pytest.raises(PermissionError, match="FPSS_TIER1_VAULT_DENIED"):
+        vault.inject(0, "fixture.invalid", mcp_caller=dispatch)
+    lookup.assert_not_called()
+    dispatch.assert_not_called()
+
+
+def test_tier1_minimal_output_without_reading_vault(monkeypatch, capsys):
+    monkeypatch.setenv("REACH_EXECUTION_PROFILE", "fpss-tier1")
+    lookup = MagicMock()
+    monkeypatch.setattr(ReachVault, "_read_raw", lookup)
+    for args in (["get", "fixture.invalid"], ["list"]):
+        assert main(args) == 0
+        output = capsys.readouterr()
+        assert json.loads(output.out) == {"enabled": False}
+        assert not output.err
+    lookup.assert_not_called()

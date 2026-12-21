@@ -34,6 +34,19 @@ from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 logger = logging.getLogger("reach_vault")
 
+TIER1_DENIED = "FPSS_TIER1_VAULT_DENIED"
+TIER1_EXIT = 3
+
+
+def _vault_allowed() -> bool:
+    return os.environ.get("REACH_EXECUTION_PROFILE", "legacy") == "legacy"
+
+
+def _require_vault() -> None:
+    if not _vault_allowed():
+        raise PermissionError(TIER1_DENIED)
+
+
 DEFAULT_VAULT_DIR = Path.home() / ".reach" / "vault"
 DEFAULT_VAULT_FILE = DEFAULT_VAULT_DIR / "secrets.json"
 DEFAULT_REACH_API = os.environ.get("REACH_AGENT_URL", "http://127.0.0.1:4200")
@@ -281,6 +294,7 @@ class ReachVault:
 
     def _read_raw(self) -> Dict[str, Any]:
         """Read and parse vault data from disk, handling optional decryption."""
+        _require_vault()
         if not self.vault_file.exists():
             return {}
 
@@ -431,6 +445,7 @@ class ReachVault:
         Enforces origin validation: verifies that the active tab's domain matches
         the target bound domain before typing any credentials.
         """
+        _require_vault()
         canonical = normalize_domain(domain)
         creds = self.get(canonical)
         username = creds["username"]
@@ -590,7 +605,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     # inject <screen> <domain>
     p_inj = subparsers.add_parser(
-        "inject", help="Inject credentials into screen via input typing"
+        "inject", aliases=[] if _vault_allowed() else ["login"], help="Inject credentials into screen via input typing"
     )
     p_inj.add_argument("screen", type=int, help="Screen ID (e.g. 0)")
     p_inj.add_argument("domain", help="Target domain")
@@ -624,6 +639,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
 
     args = parser.parse_args(argv)
+    if not _vault_allowed():
+        # Never open the vault, echo a domain, or report account metadata.
+        if args.command == "list" or (args.command == "get" and not args.reveal):
+            print(json.dumps({"enabled": False}))
+            return 0
+        print(json.dumps({"error": TIER1_DENIED}), file=sys.stderr)
+        return TIER1_EXIT
+
     vault = ReachVault(vault_path=args.vault_path, key=args.key)
 
     try:

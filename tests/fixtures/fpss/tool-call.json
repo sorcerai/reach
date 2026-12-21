@@ -1,0 +1,10 @@
+{
+  "operation": "synthetic.update",
+  "target": "stage0-fixture",
+  "arguments": {
+    "record_id": "fixture-001",
+    "value": "approved-synthetic-value"
+  },
+  "approval_id": "approval-1",
+  "base_rev": "rev-17"
+}

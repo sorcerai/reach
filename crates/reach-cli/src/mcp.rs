@@ -39,6 +39,24 @@ pub struct JsonRpcError {
     pub data: Option<serde_json::Value>,
 }
 
+pub fn parse_error() -> JsonRpcResponse {
+    JsonRpcResponse::error(RequestId::Number(0), -32700, "parse error")
+}
+
+/// Identical discovery and denial responses on HTTP and stdio. Strict sessions
+/// have no Docker dispatch capability, even if the guest claims a different profile.
+pub fn tier1_response(req: &JsonRpcRequest) -> JsonRpcResponse {
+    let id = req.id.clone();
+    match req.method.as_str() {
+        "initialize" => {
+            JsonRpcResponse::success(id, serde_json::json!(McpInitializeResult::default()))
+        }
+        "notifications/initialized" | "ping" => JsonRpcResponse::success(id, serde_json::json!({})),
+        "tools/list" => JsonRpcResponse::success(id, serde_json::json!({"tools": []})),
+        _ => JsonRpcResponse::error(id, -32003, crate::tools::TIER1_DENIED),
+    }
+}
+
 impl JsonRpcResponse {
     pub fn success(id: RequestId, result: serde_json::Value) -> Self {
         Self {
@@ -293,6 +311,10 @@ pub struct PageTextParams {
     pub selector: Option<String>,
     #[serde(default)]
     pub format: Option<String>,
+    #[serde(default)]
+    pub view: Option<String>,
+    #[serde(default)]
+    pub max_lines: Option<usize>,
     #[serde(default = "default_page_text_timeout")]
     pub timeout_ms: u64,
     #[serde(default)]
@@ -355,7 +377,7 @@ fn default_auth_timeout_seconds() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolResponse {
     pub content: Vec<ContentBlock>,
-    #[serde(default)]
+    #[serde(default, rename = "isError", alias = "is_error")]
     pub is_error: bool,
 }
 
@@ -460,6 +482,9 @@ impl SseMessage {
 // ═══════════════════════════════════════════════════════════
 
 pub fn tool_definitions() -> Vec<ToolDefinition> {
+    if !crate::tools::raw_tools_allowed() {
+        return Vec::new();
+    }
     vec![
         ToolDefinition {
             name: "screenshot".into(),
@@ -500,6 +525,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "text": { "type": "string" },
                     "ref": { "type": "string", "description": "Optional element ref from page_text (e.g. '@e1' or 'e1') to focus before typing" },
                     "clear": { "type": "boolean", "default": false, "description": "Clear field before typing" },
+                    "submit": { "type": "boolean", "default": false, "description": "Automatically press Enter/Return after typing (combines fill + submit)" },
                     "sandbox": { "type": "string" },
                     "screen": { "type": "integer", "default": 0 }
                 }
@@ -527,6 +553,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "url": { "type": "string" },
                     "headed": { "type": "boolean", "default": true },
+                    "snapshot": { "type": "boolean", "default": false, "description": "If true, automatically captures and returns the compact AXTree after navigation (combines browse + page_text into 1 turn)" },
+                    "query": { "type": "string", "description": "Optional search term(s) to filter the inline snapshot AXTree" },
                     "sandbox": { "type": "string" },
                     "screen": { "type": "integer", "default": 0 }
                 }
@@ -601,6 +629,21 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                         "enum": ["axtree", "text", "both"],
                         "default": "both",
                         "description": "Output format: concise semantic AXTree with refs, raw text, or both"
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional search term(s) to filter the AXTree and text to only lines containing matching keywords"
+                    },
+                    "view": {
+                        "type": "string",
+                        "enum": ["compact", "full"],
+                        "default": "compact",
+                        "description": "View mode: 'compact' (capped at max_lines with truncation hint) or 'full'"
+                    },
+                    "max_lines": {
+                        "type": "integer",
+                        "default": 200,
+                        "description": "Maximum lines returned before truncation in compact mode"
                     },
                     "timeout_ms": {
                         "type": "integer",

@@ -14,21 +14,27 @@ pub struct ConnectArgs {
 }
 
 pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
-    let cfg = ReachConfig::load();
-    let docker = DockerClient::new(cfg.docker.socket_path())?;
-    let _sandbox = docker.find(&args.target).await?;
-    let profile_broker = reach_cli::profile::ProfileBroker::default_broker();
-    let cookie_jars = reach_cli::profile::CookieJarService::default_service();
-    let ctx = ToolContext {
-        docker: &docker,
-        public_host: cfg.server.effective_public_host(),
-        agent: None,
-        profile_broker: Some(&profile_broker),
-        cookie_jars: Some(&cookie_jars),
-        owner: None,
+    let docker;
+    let profile_broker;
+    let cookie_jars;
+    let ctx = if reach_cli::tools::raw_tools_allowed() {
+        let cfg = ReachConfig::load();
+        docker = DockerClient::new(cfg.docker.socket_path())?;
+        docker.find(&args.target).await?;
+        profile_broker = reach_cli::profile::ProfileBroker::default_broker();
+        cookie_jars = reach_cli::profile::CookieJarService::default_service();
+        tracing::info!(target = args.target, "MCP stdio bridge started");
+        Some(ToolContext {
+            docker: &docker,
+            public_host: cfg.server.effective_public_host(),
+            agent: None,
+            profile_broker: Some(&profile_broker),
+            cookie_jars: Some(&cookie_jars),
+            owner: None,
+        })
+    } else {
+        None
     };
-
-    tracing::info!(target = args.target, "MCP stdio bridge started");
 
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -42,17 +48,24 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
         let request: JsonRpcRequest = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(e) => {
-                let resp = JsonRpcResponse::error(
-                    RequestId::Number(0),
-                    -32700,
-                    format!("parse error: {e}"),
-                );
+                let resp = if ctx.is_none() {
+                    reach_cli::mcp::parse_error()
+                } else {
+                    JsonRpcResponse::error(
+                        RequestId::Number(0),
+                        -32700,
+                        format!("parse error: {e}"),
+                    )
+                };
                 writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
                 continue;
             }
         };
 
-        let response = handle_request(&ctx, &args.target, &request).await;
+        let response = match &ctx {
+            Some(ctx) => handle_request(ctx, &args.target, &request).await,
+            None => reach_cli::mcp::tier1_response(&request),
+        };
         writeln!(stdout, "{}", serde_json::to_string(&response)?)?;
         stdout.flush()?;
     }

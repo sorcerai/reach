@@ -4,7 +4,11 @@ use clap::Parser;
 
 #[derive(Parser)]
 #[command(name = "reach", about = "AI-drivable containerized desktop sandbox")]
-#[command(version, propagate_version = true)]
+#[command(
+    version,
+    propagate_version = true,
+    after_help = "For strict host lifecycle operations see reach fpss --help."
+)]
 struct Cli {
     #[command(subcommand)]
     command: commands::Command,

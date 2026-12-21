@@ -13,11 +13,11 @@ use reach_cli::docker::{DockerClient, novnc_url};
 use reach_cli::mcp::{
     JsonRpcRequest, JsonRpcResponse, McpInitializeResult, ToolResponse, tool_definitions,
 };
-use reach_cli::tools::{ToolContext, dispatch};
+use reach_cli::tools::{TIER1_DENIED, ToolContext, dispatch, raw_tools_allowed};
 use std::convert::Infallible;
 use std::sync::Arc;
 
-#[derive(Args, Clone, Debug)]
+#[derive(Args, Clone)]
 pub struct ServeArgs {
     /// Port for the MCP SSE server
     #[arg(long, default_value = "4200")]
@@ -41,7 +41,7 @@ pub struct ServeArgs {
 }
 
 pub struct AppState {
-    pub docker: DockerClient,
+    pub docker: Option<DockerClient>,
     pub default_sandbox: Option<String>,
     pub public_host: String,
     pub bind_host: String,
@@ -175,13 +175,19 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         .public_host
         .unwrap_or_else(|| cfg.server.effective_public_host());
 
-    let docker = DockerClient::new(cfg.docker.socket_path())?;
-    let screens_count = match resolve_sandbox_name(&docker, args.sandbox.as_deref()).await {
-        Ok(name) => match docker.find(&name).await {
-            Ok(sb) => sb.ports.screens.max(1),
+    let docker = raw_tools_allowed()
+        .then(|| DockerClient::new(cfg.docker.socket_path()))
+        .transpose()?;
+    let screens_count = if let Some(docker) = &docker {
+        match resolve_sandbox_name(docker, args.sandbox.as_deref()).await {
+            Ok(name) => match docker.find(&name).await {
+                Ok(sb) => sb.ports.screens.max(1),
+                Err(_) => 1,
+            },
             Err(_) => 1,
-        },
-        Err(_) => 1,
+        }
+    } else {
+        1
     };
     let agent = AgentState::new(screens_count);
 
@@ -198,15 +204,22 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         cookie_jars,
     });
 
-    println!("Live view host: {}", state.public_host);
+    if state.docker.is_some() {
+        println!("Live view host: {}", state.public_host);
+    }
 
     let app = build_app(state);
 
     let addr = format!("{host}:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let addr = if port == 0 {
+        listener.local_addr()?.to_string()
+    } else {
+        addr
+    };
     println!("reach MCP server listening on {addr}");
     println!("Connect: claude mcp add reach --url http://{addr}/mcp");
 
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -293,6 +306,12 @@ async fn auth_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    if state.docker.is_none()
+        && (req.uri().path().starts_with("/agent/")
+            || (req.method() == axum::http::Method::POST && req.uri().path().starts_with("/tools")))
+    {
+        return tier1_forbidden().into_response();
+    }
     if let Some(expected_token) = &state.auth_token {
         let path = req.uri().path();
         if path.starts_with("/agent")
@@ -383,7 +402,10 @@ async fn resolve_sandbox_name(
 
 async fn resolve_sandbox(state: &AppState, requested: Option<&str>) -> anyhow::Result<String> {
     resolve_sandbox_name(
-        &state.docker,
+        state
+            .docker
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!(TIER1_DENIED))?,
         requested.or(state.default_sandbox.as_deref()),
     )
     .await
@@ -392,9 +414,9 @@ async fn resolve_sandbox(state: &AppState, requested: Option<&str>) -> anyhow::R
 async fn agent_screens_handler(
     State(state): State<Arc<AppState>>,
 ) -> Json<Vec<ScreenInfoResponse>> {
-    let sb = match resolve_sandbox(&state, None).await {
-        Ok(name) => state.docker.find(&name).await.ok(),
-        Err(_) => None,
+    let sb = match (&state.docker, resolve_sandbox(&state, None).await) {
+        (Some(docker), Ok(name)) => docker.find(&name).await.ok(),
+        _ => None,
     };
 
     if let Some(ref sb) = sb {
@@ -427,9 +449,9 @@ async fn agent_screen_get_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u32>,
 ) -> Result<Json<ScreenInfoResponse>, (StatusCode, Json<serde_json::Value>)> {
-    let sb = match resolve_sandbox(&state, None).await {
-        Ok(name) => state.docker.find(&name).await.ok(),
-        Err(_) => None,
+    let sb = match (&state.docker, resolve_sandbox(&state, None).await) {
+        (Some(docker), Ok(name)) => docker.find(&name).await.ok(),
+        _ => None,
     };
 
     if let Some(ref sb) = sb {
@@ -905,16 +927,28 @@ async fn agent_wait_handler(
 async fn mcp_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(req): Json<JsonRpcRequest>,
-) -> Result<Json<JsonRpcResponse>, (StatusCode, Json<serde_json::Value>)> {
+    body: Result<Json<JsonRpcRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(req) = match body {
+        Ok(request) => request,
+        Err(_) if state.docker.is_none() => {
+            return Json(reach_cli::mcp::parse_error()).into_response();
+        }
+        Err(error) => return error.into_response(),
+    };
+    let Some(docker) = &state.docker else {
+        return Json(reach_cli::mcp::tier1_response(&req)).into_response();
+    };
     if req.method == "tools/call" {
         let tool_name = req.params.get("name").and_then(|v| v.as_str());
         let args = req.params.get("arguments").cloned().unwrap_or_default();
         let screen = reach_cli::tools::screen_for(&args);
-        validate_tool_screen(&state, screen, &headers, tool_name)?;
+        if let Err(error) = validate_tool_screen(&state, screen, &headers, tool_name) {
+            return error.into_response();
+        }
     }
 
-    Ok(Json(handle_mcp(&state, &headers, &req).await))
+    Json(handle_mcp(&state, docker, &headers, &req).await).into_response()
 }
 
 async fn sse_handler() -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
@@ -927,12 +961,20 @@ async fn tools_list_handler() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "tools": tools }))
 }
 
+fn tier1_forbidden() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({"error": TIER1_DENIED})),
+    )
+}
+
 async fn tool_call_handler(
     State(state): State<Arc<AppState>>,
     Path(tool): Path<String>,
     headers: HeaderMap,
     Json(args): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let docker = state.docker.as_ref().ok_or_else(tier1_forbidden)?;
     let screen = reach_cli::tools::screen_for(&args);
     validate_tool_screen(&state, screen, &headers, Some(&tool))?;
 
@@ -948,7 +990,7 @@ async fn tool_call_handler(
         .map(String::from);
 
     let ctx = ToolContext {
-        docker: &state.docker,
+        docker,
         public_host: state.public_host.clone(),
         agent: Some(&state.agent),
         profile_broker: Some(&state.profile_broker),
@@ -1019,6 +1061,7 @@ async fn tools_post_handler(
 
 async fn handle_mcp(
     state: &AppState,
+    docker: &DockerClient,
     headers: &HeaderMap,
     req: &JsonRpcRequest,
 ) -> JsonRpcResponse {
@@ -1051,7 +1094,7 @@ async fn handle_mcp(
                 .map(String::from);
 
             let ctx = ToolContext {
-                docker: &state.docker,
+                docker,
                 public_host: state.public_host.clone(),
                 agent: Some(&state.agent),
                 profile_broker: Some(&state.profile_broker),
@@ -1123,7 +1166,7 @@ mod tests {
             std::path::PathBuf::from("/tmp/reach-test-jars"),
         ));
         Arc::new(AppState {
-            docker,
+            docker: Some(docker),
             default_sandbox: None,
             public_host: "127.0.0.1".into(),
             bind_host: "127.0.0.1".into(),

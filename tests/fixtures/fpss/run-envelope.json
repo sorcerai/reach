@@ -1,0 +1,23 @@
+{
+  "claims": {
+    "run_id": "run-1",
+    "tenant_id": "synthetic-internal",
+    "spec_hash": "sha256:1ba925bdc0247d1f80af8e079b861eba21a428479b15ce4d139f8193e6a5e763",
+    "iss": "synthetic-flagship",
+    "kid": "test-flagship",
+    "principal": "stage0-workload",
+    "model": {
+      "provider": "synthetic",
+      "name": "fixture",
+      "version": "v1"
+    },
+    "allowed_tools": [
+      "synthetic.update"
+    ],
+    "side_effect_class": "bounded-synthetic",
+    "iat": "2026-01-01T00:00:00Z",
+    "exp": "2026-01-01T00:25:00Z",
+    "jti": "grant-1"
+  },
+  "sig": "JWDUlV3tylnpj67MegEXAQkn3N01WiQXAzlbzYU-bLSMQwvmoWnXYsZDZayv7MuwXS2xNlHLhUIz9NCcVXjRCA"
+}
