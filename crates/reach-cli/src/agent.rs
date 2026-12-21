@@ -126,6 +126,10 @@ pub enum LeaseError {
     InvalidToken {
         id: u32,
     },
+    TakeoverActive {
+        id: u32,
+        phase: ScreenPhase,
+    },
 }
 
 impl fmt::Display for LeaseError {
@@ -143,6 +147,12 @@ impl fmt::Display for LeaseError {
             ),
             Self::InvalidToken { id } => {
                 write!(f, "invalid or mismatched lease token for screen {id}")
+            }
+            Self::TakeoverActive { id, phase } => {
+                write!(
+                    f,
+                    "cannot release screen {id} while human takeover is active ({phase})"
+                )
             }
         }
     }
@@ -486,7 +496,7 @@ impl AgentState {
         Ok(LeaseResponse::new(id, owner, token, handoff_gen))
     }
 
-    /// Release screen by ID, verifying the lease token (or allowing owner/admin).
+    /// Release screen by ID, verifying the lease token and ensuring no active human takeover.
     pub fn release_screen(
         &self,
         id: u32,
@@ -499,18 +509,28 @@ impl AgentState {
             .find(|s| s.id == id)
             .ok_or(LeaseError::NotFound(id))?;
 
-        let is_admin = owner == "admin";
-
-        if let Some(tok) = token {
-            if s.lease_token.as_deref() != Some(tok) && !is_admin {
+        if let Some(expected_tok) = s.lease_token.as_deref() {
+            if token != Some(expected_tok) {
                 return Err(LeaseError::InvalidToken { id });
             }
-        } else if !is_admin && s.owner.as_deref() != Some(owner) {
-            return Err(LeaseError::NotOwner {
-                id,
-                expected: owner.to_string(),
-                actual: s.owner.clone(),
-            });
+        } else {
+            if token.is_some() {
+                return Err(LeaseError::InvalidToken { id });
+            }
+            if s.owner.is_some() && s.owner.as_deref() != Some(owner) {
+                return Err(LeaseError::NotOwner {
+                    id,
+                    expected: owner.to_string(),
+                    actual: s.owner.clone(),
+                });
+            }
+        }
+
+        if matches!(
+            s.phase,
+            ScreenPhase::HandoffPending | ScreenPhase::HumanActive
+        ) {
+            return Err(LeaseError::TakeoverActive { id, phase: s.phase });
         }
 
         s.owner = None;
@@ -892,7 +912,9 @@ mod tests {
         assert_eq!(a.lease("otto").unwrap(), 1);
         assert!(matches!(a.lease("third"), Err(LeaseError::NoFreeScreen)));
         assert!(a.release(1, "piper").is_err());
-        a.release(1, "otto").unwrap();
+        assert!(a.release(1, "otto").is_err());
+        let otto_token = a.lease_token(1).expect("lease token should exist");
+        a.release_screen(1, "otto", Some(&otto_token)).unwrap();
         assert_eq!(a.lease("third").unwrap(), 1);
     }
 
@@ -932,7 +954,12 @@ mod tests {
 
         // Rejection on non-owner without token
         let err2 = a.release_screen(0, "intruder", None).unwrap_err();
-        assert!(matches!(err2, LeaseError::NotOwner { .. }));
+        assert_eq!(err2, LeaseError::InvalidToken { id: 0 });
+        assert!(a.is_leased(0));
+
+        // Rejection on owner without token
+        let err3 = a.release_screen(0, "browser-use", None).unwrap_err();
+        assert_eq!(err3, LeaseError::InvalidToken { id: 0 });
         assert!(a.is_leased(0));
 
         // Success with valid token
@@ -943,31 +970,77 @@ mod tests {
     }
 
     #[test]
-    fn release_screen_admin_override() {
+    fn release_screen_rejects_admin_bypass() {
         let a = AgentState::new(1);
-        let _res = a.lease_screen(0, "worker").unwrap();
+        let res = a.lease_screen(0, "worker").unwrap();
         assert!(a.is_leased(0));
 
-        // Admin can release even with wrong token or no token
-        a.release_screen(0, "admin", Some("wrong-token")).unwrap();
-        assert!(!a.is_leased(0));
-        assert_eq!(a.lease_token(0), None);
+        // "admin" cannot release with wrong token or no token
+        assert_eq!(
+            a.release_screen(0, "admin", Some("wrong-token"))
+                .unwrap_err(),
+            LeaseError::InvalidToken { id: 0 }
+        );
+        assert_eq!(
+            a.release_screen(0, "admin", None).unwrap_err(),
+            LeaseError::InvalidToken { id: 0 }
+        );
+        assert!(a.is_leased(0));
+        assert_eq!(a.lease_token(0), Some(res.token));
+    }
 
-        // Lease again and admin release without token
-        let _ = a.lease_screen(0, "worker").unwrap();
-        a.release_screen(0, "admin", None).unwrap();
+    #[test]
+    fn release_screen_rejects_owner_match_without_token() {
+        let a = AgentState::new(1);
+        let res = a.lease_screen(0, "otto").unwrap();
+        assert!(a.is_leased(0));
+
+        // Owner cannot release without token when lease_token exists
+        assert_eq!(
+            a.release(0, "otto").unwrap_err(),
+            LeaseError::InvalidToken { id: 0 }
+        );
+        assert!(a.is_leased(0));
+
+        // Valid token releases cleanly
+        a.release_screen(0, "otto", Some(&res.token)).unwrap();
         assert!(!a.is_leased(0));
     }
 
     #[test]
-    fn release_screen_owner_match_without_token() {
+    fn release_screen_refuses_handoff_pending_and_human_active() {
         let a = AgentState::new(1);
-        let _res = a.lease_screen(0, "otto").unwrap();
-        assert!(a.is_leased(0));
+        let res = a.lease_screen(0, "bot").unwrap();
 
-        // Owner can release without token
-        a.release(0, "otto").unwrap();
+        // Transition to HandoffPending -> release refused even with valid token
+        a.request_takeover(0, Some("captcha".into()), None).unwrap();
+        assert_eq!(
+            a.release_screen(0, "bot", Some(&res.token)).unwrap_err(),
+            LeaseError::TakeoverActive {
+                id: 0,
+                phase: ScreenPhase::HandoffPending,
+            }
+        );
+        assert!(a.is_leased(0));
+        assert_eq!(a.phase(0), Some(ScreenPhase::HandoffPending));
+
+        // Transition to HumanActive -> release refused even with valid token
+        a.human_connected(0).unwrap();
+        assert_eq!(
+            a.release_screen(0, "bot", Some(&res.token)).unwrap_err(),
+            LeaseError::TakeoverActive {
+                id: 0,
+                phase: ScreenPhase::HumanActive,
+            }
+        );
+        assert!(a.is_leased(0));
+        assert_eq!(a.phase(0), Some(ScreenPhase::HumanActive));
+
+        // After human hands back (HumanDone), release with valid token succeeds
+        a.human_handback(0).unwrap();
+        a.release_screen(0, "bot", Some(&res.token)).unwrap();
         assert!(!a.is_leased(0));
+        assert_eq!(a.phase(0), Some(ScreenPhase::Idle));
     }
 
     #[test]
