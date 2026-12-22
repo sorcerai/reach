@@ -137,6 +137,11 @@ pub enum ProcessState {
         restart_count: u32,
         last_error: String,
     },
+    Backoff {
+        exit_code: Option<i32>,
+        restart_count: u32,
+        observed_at: std::time::Instant,
+    },
 }
 
 impl ProcessState {
@@ -162,6 +167,7 @@ impl ProcessState {
         match self {
             ProcessState::Running { restart_count, .. } => *restart_count,
             ProcessState::Failed { restart_count, .. } => *restart_count,
+            ProcessState::Backoff { restart_count, .. } => *restart_count,
             _ => 0,
         }
     }
@@ -169,6 +175,7 @@ impl ProcessState {
     pub fn exit_code(&self) -> Option<i32> {
         match self {
             ProcessState::Failed { exit_code, .. } => *exit_code,
+            ProcessState::Backoff { exit_code, .. } => *exit_code,
             _ => None,
         }
     }
@@ -500,121 +507,122 @@ impl Supervisor {
     pub async fn check_and_restart(&mut self) -> Result<usize> {
         let mut restarted = 0;
 
-        // Snapshot which processes are running before mutable iteration
-        let running_names: Vec<String> = self
-            .processes
-            .iter()
-            .filter(|p| p.state.is_running())
-            .map(|p| p.spec.name.clone())
-            .collect();
+        let record_exit = |proc: &mut ManagedProcess, status: std::process::ExitStatus| {
+            let count = proc.state.restart_count();
+            let exit_code = status.code();
+            let RestartPolicy::Always { max_restarts, .. } = proc.spec.restart;
+            proc.state = if count >= max_restarts {
+                ProcessState::Failed {
+                    exit_code,
+                    restart_count: count,
+                    last_error: format!("max restarts exceeded (exit code: {exit_code:?})"),
+                }
+            } else {
+                ProcessState::Backoff {
+                    exit_code,
+                    restart_count: count,
+                    observed_at: std::time::Instant::now(),
+                }
+            };
+        };
 
+        // Observe every exit before making any dependency decisions.
         for proc in &mut self.processes {
             if let ProcessState::Running {
                 child,
+                started_at,
                 restart_count,
                 ..
             } = &mut proc.state
             {
-                // Non-blocking check if process exited
                 match child.try_wait() {
-                    Ok(Some(status)) => {
-                        let code = status.code();
-                        let count = *restart_count;
-
-                        tracing::warn!(
-                            name = %proc.spec.name,
-                            exit_code = ?code,
-                            restart_count = count,
-                            "process exited unexpectedly"
-                        );
-
-                        // Check restart policy
-                        match &proc.spec.restart {
-                            RestartPolicy::Always {
-                                max_restarts,
-                                backoff,
-                            } => {
-                                if count >= *max_restarts {
-                                    tracing::error!(
-                                        name = %proc.spec.name,
-                                        "max restarts ({max_restarts}) exceeded"
-                                    );
-                                    proc.state = ProcessState::Failed {
-                                        exit_code: code,
-                                        restart_count: count,
-                                        last_error: format!(
-                                            "max restarts exceeded (exit code: {:?})",
-                                            code
-                                        ),
-                                    };
-                                    continue;
-                                }
-
-                                // Backoff before restart
-                                time::sleep(*backoff).await;
-
-                                // Check dependencies are still running
-                                let deps_ok = proc
-                                    .spec
-                                    .depends_on
-                                    .iter()
-                                    .all(|dep| running_names.contains(dep));
-
-                                if !deps_ok {
-                                    tracing::warn!(
-                                        name = %proc.spec.name,
-                                        "dependency not running, marking failed"
-                                    );
-                                    proc.state = ProcessState::Failed {
-                                        exit_code: code,
-                                        restart_count: count,
-                                        last_error: "dependency not running".into(),
-                                    };
-                                    continue;
-                                }
-
-                                // Restart
-                                tracing::info!(
-                                    name = %proc.spec.name,
-                                    attempt = count + 1,
-                                    "restarting process"
-                                );
-
-                                match proc.spec.child_command().spawn() {
-                                    Ok(new_child) => {
-                                        let pid = new_child.id().unwrap_or(0);
-                                        proc.state = ProcessState::Running {
-                                            child: new_child,
-                                            pid,
-                                            started_at: std::time::Instant::now(),
-                                            restart_count: count + 1,
-                                        };
-                                        if proc.spec.name.starts_with("xvfb-") {
-                                            let display = proc
-                                                .spec
-                                                .args
-                                                .first()
-                                                .cloned()
-                                                .unwrap_or_else(|| ":99".into());
-                                            set_root_background(&display).await;
-                                        }
-                                        restarted += 1;
-                                    }
-                                    Err(e) => {
-                                        proc.state = ProcessState::Failed {
-                                            exit_code: code,
-                                            restart_count: count,
-                                            last_error: e.to_string(),
-                                        };
-                                    }
-                                }
-                            }
+                    Ok(Some(status)) => record_exit(proc, status),
+                    Ok(None) => {
+                        if started_at.elapsed() >= Duration::from_secs(60) {
+                            *restart_count = 0;
                         }
                     }
-                    Ok(None) => {} // still running
-                    Err(e) => {
-                        tracing::error!(name = %proc.spec.name, error = %e, "failed to check process");
+                    Err(e) => tracing::error!(name = %proc.spec.name, error = %e, "failed to check process"),
+                }
+            }
+        }
+
+        for idx in 0..self.processes.len() {
+            let ProcessState::Backoff {
+                exit_code,
+                restart_count,
+                observed_at,
+            } = self.processes[idx].state else {
+                continue;
+            };
+            let RestartPolicy::Always { backoff, .. } = self.processes[idx].spec.restart;
+            let delay = backoff.saturating_mul(1 << restart_count.min(4));
+            if observed_at.elapsed() < delay {
+                continue;
+            }
+
+            // Check the actual child, not merely its previously observed state.
+            let deps = self.processes[idx].spec.depends_on.clone();
+            let mut deps_ok = true;
+            let mut failure = None;
+            for dep in &deps {
+                let Some(parent) = self.processes.iter_mut().find(|p| p.spec.name == *dep) else {
+                    deps_ok = false;
+                    continue;
+                };
+                if let ProcessState::Running { child, .. } = &mut parent.state {
+                    match child.try_wait() {
+                        Ok(Some(status)) => record_exit(parent, status),
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::error!(name = %parent.spec.name, error = %e, "failed to check process");
+                            deps_ok = false;
+                        }
                     }
+                }
+                match &parent.state {
+                    ProcessState::Running { .. } => {}
+                    ProcessState::Failed { last_error, .. } => {
+                        failure = Some(format!("dependency {dep} failed: {last_error}"));
+                        break;
+                    }
+                    _ => deps_ok = false,
+                }
+            }
+            if let Some(last_error) = failure {
+                self.processes[idx].state = ProcessState::Failed {
+                    exit_code,
+                    restart_count,
+                    last_error,
+                };
+                continue;
+            }
+            if !deps_ok {
+                continue;
+            }
+
+            let proc = &mut self.processes[idx];
+            match proc.spec.child_command().spawn() {
+                Ok(child) => {
+                    let pid = child.id().unwrap_or(0);
+                    proc.state = ProcessState::Running {
+                        child,
+                        pid,
+                        started_at: std::time::Instant::now(),
+                        restart_count: restart_count + 1,
+                    };
+                    if proc.spec.name.starts_with("xvfb-") {
+                        let display = proc.spec.args.first().cloned().unwrap_or_else(|| ":99".into());
+                        tokio::spawn(async move { set_root_background(&display).await });
+                    }
+                    restarted += 1;
+                }
+                Err(e) => {
+                    proc.state = ProcessState::Failed {
+                        exit_code,
+                        restart_count,
+                        last_error: e.to_string(),
+                    };
                 }
             }
         }
@@ -633,6 +641,7 @@ impl Supervisor {
                     ProcessState::Starting => ProcessStatus::Starting,
                     ProcessState::Stopped => ProcessStatus::Stopped,
                     ProcessState::Failed { .. } => ProcessStatus::Failed,
+                    ProcessState::Backoff { .. } => ProcessStatus::Starting,
                 },
                 pid: p.state.pid(),
                 uptime_secs: p.state.uptime().map(|d| d.as_secs_f64()),
@@ -911,6 +920,124 @@ mod tests {
         }
     }
 
+    fn test_spec(name: &str, backoff: Duration, deps: &[&str]) -> ProcessSpec {
+        ProcessSpec {
+            name: name.into(),
+            command: "sleep",
+            args: vec!["30".into()],
+            env: vec![],
+            restart: RestartPolicy::Always { max_restarts: 5, backoff },
+            depends_on: deps.iter().map(|s| (*s).into()).collect(),
+            ready_check: ReadyCheck::Immediate,
+        }
+    }
+
+    async fn kill_process(sup: &mut Supervisor, idx: usize) {
+        if let ProcessState::Running { child, .. } = &mut sup.processes[idx].state {
+            child.kill().await.unwrap();
+        } else {
+            panic!("process is not running");
+        }
+    }
+
+    #[tokio::test]
+    async fn dependency_crash_recovers_and_defers_child() {
+        let mut sup = Supervisor::default();
+        sup.spawn_process(test_spec("parent", Duration::from_millis(50), &[])).await.unwrap();
+        sup.spawn_process(test_spec("child", Duration::ZERO, &["parent"])).await.unwrap();
+        kill_process(&mut sup, 0).await;
+        kill_process(&mut sup, 1).await;
+        assert_eq!(sup.check_and_restart().await.unwrap(), 0);
+        assert!(matches!(sup.processes[1].state, ProcessState::Backoff { .. }));
+        time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(sup.check_and_restart().await.unwrap(), 2);
+        sup.stop_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sibling_progress_during_backoff() {
+        let mut sup = Supervisor::default();
+        sup.spawn_process(test_spec("slow", Duration::from_secs(10), &[])).await.unwrap();
+        sup.spawn_process(test_spec("fast", Duration::ZERO, &[])).await.unwrap();
+        kill_process(&mut sup, 0).await;
+        kill_process(&mut sup, 1).await;
+        assert_eq!(time::timeout(Duration::from_secs(1), sup.check_and_restart()).await.unwrap().unwrap(), 1);
+        sup.stop_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_exhaustion_is_terminal() {
+        let mut sup = Supervisor::default();
+        let mut spec = test_spec("exhausted", Duration::ZERO, &[]);
+        spec.restart = RestartPolicy::Always { max_restarts: 1, backoff: Duration::ZERO };
+        sup.spawn_process(spec).await.unwrap();
+        kill_process(&mut sup, 0).await;
+        assert_eq!(sup.check_and_restart().await.unwrap(), 1);
+        kill_process(&mut sup, 0).await;
+        assert_eq!(sup.check_and_restart().await.unwrap(), 0);
+        assert_eq!(sup.health()[0].status, ProcessStatus::Failed);
+        assert_eq!(sup.check_and_restart().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn exhausted_parent_fails_waiting_child() {
+        let mut sup = Supervisor::default();
+        let mut parent = test_spec("parent", Duration::ZERO, &[]);
+        parent.restart = RestartPolicy::Always { max_restarts: 0, backoff: Duration::ZERO };
+        sup.spawn_process(parent).await.unwrap();
+        sup.spawn_process(test_spec("child", Duration::ZERO, &["parent"])).await.unwrap();
+        kill_process(&mut sup, 0).await;
+        kill_process(&mut sup, 1).await;
+        assert_eq!(sup.check_and_restart().await.unwrap(), 0);
+        let health = sup.health();
+        assert_eq!(health[0].status, ProcessStatus::Failed);
+        assert_eq!(health[1].status, ProcessStatus::Failed);
+        assert!(health[1].last_error.as_deref().unwrap().contains("parent"));
+    }
+
+    #[tokio::test]
+    async fn backoff_doubles_and_caps_at_sixteen_times_base() {
+        let mut sup = Supervisor::default();
+        sup.spawn_process(test_spec("backoff", Duration::from_secs(1), &[])).await.unwrap();
+        kill_process(&mut sup, 0).await;
+        for (count, elapsed, expected) in [(0, 0, 0), (1, 1, 0), (4, 15, 0), (8, 16, 1)] {
+            sup.processes[0].state = ProcessState::Backoff {
+                exit_code: None,
+                restart_count: count,
+                observed_at: std::time::Instant::now() - Duration::from_secs(elapsed),
+            };
+            assert_eq!(sup.check_and_restart().await.unwrap(), expected);
+        }
+        sup.stop_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exited_process_does_not_reset_unobserved_healthy_time() {
+        let mut sup = Supervisor::default();
+        let mut spec = test_spec("exited", Duration::ZERO, &[]);
+        spec.restart = RestartPolicy::Always { max_restarts: 1, backoff: Duration::ZERO };
+        sup.spawn_process(spec).await.unwrap();
+        if let ProcessState::Running { started_at, restart_count, .. } = &mut sup.processes[0].state {
+            *started_at -= Duration::from_secs(60);
+            *restart_count = 1;
+        }
+        kill_process(&mut sup, 0).await;
+        assert_eq!(sup.check_and_restart().await.unwrap(), 0);
+        assert_eq!(sup.health()[0].status, ProcessStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn healthy_runtime_resets_restart_count() {
+        let mut sup = Supervisor::default();
+        sup.spawn_process(test_spec("healthy", Duration::ZERO, &[])).await.unwrap();
+        if let ProcessState::Running { started_at, restart_count, .. } = &mut sup.processes[0].state {
+            *started_at -= Duration::from_secs(60);
+            *restart_count = 4;
+        }
+        sup.check_and_restart().await.unwrap();
+        assert_eq!(sup.health()[0].restart_count, 0);
+        sup.stop_all().await.unwrap();
+    }
     #[test]
     fn x11vnc_uses_password_when_env_set() {
         let sup = Supervisor::new(99, 1280, 720).with_vnc_password(Some("s3cret".into()));
