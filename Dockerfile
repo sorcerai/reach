@@ -1,5 +1,7 @@
 # Stage 1: Build reach-supervisor
-FROM rust:1.94-bookworm AS builder
+# Base images pinned to multi-arch index digests (verified with
+# `docker buildx imagetools inspect <image>`; tag kept for readability).
+FROM rust:1.94-bookworm@sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506ba959f9685b308a55 AS builder
 
 WORKDIR /build
 COPY Cargo.toml Cargo.lock* ./
@@ -7,8 +9,9 @@ COPY crates/ crates/
 
 RUN cargo build --release -p reach-supervisor
 
-# Stage 2: Runtime
-FROM ubuntu:24.04
+# Stage 2: reach-base — stable runtime layer prefix (OS deps, Chrome, Node,
+# Playwright, noVNC). Kept ahead of the app layers so app rebuilds reuse it.
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS reach-base
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV DISPLAY=:99
@@ -83,6 +86,10 @@ RUN git_url="https://github.com/novnc/noVNC.git" && \
     git clone --branch v1.5.0 --depth 1 $git_url /opt/noVNC && \
     git clone --branch v0.12.0 --depth 1 https://github.com/novnc/websockify /opt/noVNC/utils/websockify && \
     apt-get purge -y git && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
+
+# Stage 3: Reach app layers — binaries, scripts, config, user. Only these
+# rebuild on app changes; reach-base above stays cached.
+FROM reach-base
 
 # Layer 6: reach-supervisor binary
 COPY --from=builder /build/target/release/reach-supervisor /usr/local/bin/reach-supervisor

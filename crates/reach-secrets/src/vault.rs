@@ -74,12 +74,21 @@ impl From<std::time::SystemTimeError> for VaultError {
 // Data Structures
 // ═══════════════════════════════════════════════════════════
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Credential {
     pub username: String,
     pub password: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub totp_secret: Option<String>,
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("username", &self.username)
+            .field("has_totp", &self.totp_secret.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -98,8 +107,30 @@ pub struct VaultData {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum StoredData {
-    Structured(VaultData),
+    // Structured defaults missing credentials to empty, so try legacy maps first.
     Flat(BTreeMap<String, Credential>),
+    Structured(VaultData),
+}
+
+fn validate_field(field: &str) -> Result<(), VaultError> {
+    if field.bytes().any(|b| b.is_ascii_control()) {
+        return Err(VaultError::Other("control character in vault entry".into()));
+    }
+    Ok(())
+}
+
+impl VaultData {
+    fn validate(&self) -> Result<(), VaultError> {
+        for (domain, cred) in &self.credentials {
+            for field in [domain, &cred.username, &cred.password]
+                .into_iter()
+                .chain(&cred.totp_secret)
+            {
+                validate_field(field)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -387,6 +418,15 @@ pub struct Vault {
 }
 
 impl Vault {
+    const MAX_BYTES: u64 = 64 * 1024;
+
+    fn check_size(size: u64) -> Result<(), VaultError> {
+        if size > Self::MAX_BYTES {
+            return Err(VaultError::Other("vault exceeds 64 KiB".into()));
+        }
+        Ok(())
+    }
+
     /// Create a new `Vault` pointing to the specified path.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
@@ -450,16 +490,29 @@ impl Vault {
 
         let _ = enforce_file_permissions(&self.path);
 
-        let content = std::fs::read_to_string(&self.path)?;
+        let file = std::fs::File::open(&self.path)?;
+        let size = file.metadata()?.len();
+        Self::read_data(file, size)
+    }
+
+    fn read_data(file: std::fs::File, size: u64) -> Result<VaultData, VaultError> {
+        use std::io::Read;
+
+        Self::check_size(size)?;
+        let mut content = String::with_capacity(size as usize);
+        file.take(Self::MAX_BYTES + 1)
+            .read_to_string(&mut content)?;
+        Self::check_size(content.len() as u64)?;
         if content.trim().is_empty() {
             return Ok(VaultData::default());
         }
 
-        match serde_json::from_str::<StoredData>(&content) {
-            Ok(StoredData::Structured(v)) => Ok(v),
-            Ok(StoredData::Flat(m)) => Ok(VaultData { credentials: m }),
-            Err(e) => Err(VaultError::Json(e)),
-        }
+        let data = match serde_json::from_str::<StoredData>(&content)? {
+            StoredData::Structured(v) => v,
+            StoredData::Flat(credentials) => VaultData { credentials },
+        };
+        data.validate()?;
+        Ok(data)
     }
 
     /// Save vault data to disk, enforcing 0700 dir permissions and 0600 file permissions.
@@ -469,7 +522,9 @@ impl Vault {
             enforce_dir_permissions(parent)?;
         }
 
+        data.validate()?;
         let json_str = serde_json::to_string_pretty(data)?;
+        Self::check_size(json_str.len() as u64)?;
 
         #[cfg(unix)]
         {
@@ -504,6 +559,10 @@ impl Vault {
         password: &str,
         totp_secret: Option<&str>,
     ) -> Result<(), VaultError> {
+        validate_field(domain)?;
+        if let Some(secret) = totp_secret {
+            validate_field(secret)?;
+        }
         let normalized = normalize_domain(domain);
         if normalized.is_empty() {
             return Err(VaultError::Other("domain cannot be empty".into()));
@@ -730,7 +789,24 @@ mod tests {
     }
 
     #[test]
-    fn test_vault_persistence_and_permissions() {
+    fn vault_debug_and_storage() {
+        let json = r#"{"credentials":{"example.org":{"username":"A B","password":" secret pass ","totp_secret":"MZXW 6YTB"}}}"#;
+        let data: VaultData = serde_json::from_str(json).unwrap();
+        let cred = &data.credentials["example.org"];
+        for text in [
+            format!("{cred:?}"),
+            format!("{cred:#?}"),
+            format!("{data:?}"),
+            format!("{data:#?}"),
+        ] {
+            assert!(text.contains("has_totp: true"));
+            assert!(!text.contains("secret pass"));
+            assert!(!text.contains("MZXW"));
+        }
+        assert_eq!(serde_json::to_string(&data).unwrap(), json);
+    }
+
+    fn test_vault() -> Vault {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let c = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
@@ -740,7 +816,67 @@ mod tests {
         let unique = format!("reach-test-vault-{}_{}_{}", std::process::id(), nanos, c);
         let temp_dir = std::env::temp_dir().join(unique);
         let vault_file = temp_dir.join("secrets.json");
-        let vault = Vault::new(&vault_file);
+        Vault::new(vault_file)
+    }
+
+    #[test]
+    fn vault_bounds_and_legacy_fields() {
+        let vault = test_vault();
+        let path = vault.path();
+        vault
+            .set("example.org", "A B", " secret pass ", None)
+            .unwrap();
+        let data = vault.load_data().unwrap();
+        assert_eq!(data.credentials["example.org"].password, " secret pass ");
+        let mut flat = serde_json::to_vec(&data.credentials).unwrap();
+        flat.resize(64 * 1024, b' ');
+        std::fs::write(path, flat).unwrap();
+        assert_eq!(vault.load_data().unwrap(), data);
+        assert!(vault.set("other", "u", &"x".repeat(65536), None).is_err());
+        assert_eq!(vault.load_data().unwrap(), data);
+
+        let file = std::fs::File::open(path).unwrap();
+        let size = file.metadata().unwrap().len();
+        std::fs::write(path, vec![b'!'; 65 * 1024]).unwrap();
+        for result in [vault.load_data(), Vault::read_data(file, size)] {
+            assert!(matches!(result, Err(VaultError::Other(msg)) if msg.contains("64 KiB")));
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn vault_rejects_controls() {
+        let vault = test_vault();
+        vault
+            .set("example.org", "A B", "word1", Some("MZXW 6YTB"))
+            .unwrap();
+        let json = std::fs::read_to_string(vault.path()).unwrap();
+        for (field, bad) in [
+            ("example.org", r"bad\nkey"),
+            ("A B", r"A\tB"),
+            ("word1", r"p\u0000ass"),
+            ("MZXW 6YTB", r"MZXW\u007f6YTB"),
+        ] {
+            std::fs::write(vault.path(), json.replace(field, bad)).unwrap();
+            assert!(vault.load_data().is_err());
+        }
+        std::fs::write(vault.path(), json).unwrap();
+        assert!(vault.set("other", "a\nb", "pass", None).is_err());
+        assert!(vault.set("example.org\n", "u", "pass", None).is_err());
+        assert!(
+            vault
+                .set("example.org", "u", "pass", Some("MZXW6YTB\n"))
+                .is_err()
+        );
+        assert_eq!(vault.get("example.org").unwrap().username, "A B");
+        std::fs::remove_dir_all(vault.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn test_vault_persistence_and_permissions() {
+        let vault = test_vault();
+        let vault_file = vault.path();
+        let temp_dir = vault_file.parent().unwrap();
 
         // Initially empty
         assert_eq!(vault.list(), vec![]);
@@ -781,10 +917,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let dir_meta = std::fs::metadata(&temp_dir).unwrap();
+            let dir_meta = std::fs::metadata(temp_dir).unwrap();
             assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
 
-            let file_meta = std::fs::metadata(&vault_file).unwrap();
+            let file_meta = std::fs::metadata(vault_file).unwrap();
             assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
         }
 
@@ -795,6 +931,6 @@ mod tests {
         assert_eq!(vault.list().len(), 0);
 
         // Clean up
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::remove_dir_all(temp_dir);
     }
 }

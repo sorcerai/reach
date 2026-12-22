@@ -9,6 +9,7 @@ use bollard::models::{
 };
 use futures::StreamExt;
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -229,6 +230,60 @@ pub struct ExecOutput {
     pub exit_code: i64,
     pub stdout: String,
     pub stderr: String,
+}
+
+#[derive(Default)]
+pub struct ExecOptions {
+    pub interactive: bool,
+    pub env: Vec<String>,
+    pub workdir: Option<String>,
+    pub user: Option<String>,
+}
+
+fn create_exec_options<'a>(command: &'a [String], options: &'a ExecOptions) -> CreateExecOptions<&'a str> {
+    let mut env: Vec<&str> = options.env.iter().map(String::as_str).collect();
+    if !env.iter().any(|value| value.starts_with("DISPLAY=")) {
+        env.insert(0, "DISPLAY=:99");
+    }
+    CreateExecOptions {
+        cmd: Some(command.iter().map(String::as_str).collect()),
+        attach_stdin: Some(options.interactive),
+        attach_stdout: Some(true),
+        attach_stderr: Some(true),
+        env: Some(env),
+        working_dir: options.workdir.as_deref(),
+        user: options.user.as_deref(),
+        ..Default::default()
+    }
+}
+
+async fn pump_exec_input(
+    mut input: impl tokio::io::AsyncRead + Unpin,
+    mut output: impl tokio::io::AsyncWrite + Unpin,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    tokio::io::copy(&mut input, &mut output).await?;
+    output.shutdown().await
+}
+
+async fn drain_exec(
+    mut output: impl futures::Stream<
+        Item = Result<bollard::container::LogOutput, bollard::errors::Error>,
+    > + Unpin,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<()> {
+    use bollard::container::LogOutput;
+    while let Some(frame) = output.next().await {
+        match frame? {
+            LogOutput::StdOut { message } => stdout.write_all(&message)?,
+            LogOutput::StdErr { message } => stderr.write_all(&message)?,
+            _ => {}
+        }
+    }
+    stdout.flush()?;
+    stderr.flush()?;
+    Ok(())
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -627,10 +682,16 @@ impl DockerClient {
             .await
             .context("failed to create container")?;
 
-        self.client
-            .start_container::<String>(&resp.id, None)
-            .await
-            .context("failed to start container")?;
+        if let Err(start) = self.client.start_container::<String>(&resp.id, None).await {
+            // Only this ID belongs to this create attempt. Never resolve the name again.
+            if let Err(rollback) = self.remove_verified(&resp.id).await {
+                bail!(
+                    "failed to start container {}: {start}; rollback failed: {rollback:#}",
+                    resp.id
+                );
+            }
+            return Err(start).context("failed to start container");
+        }
 
         tracing::info!(name = config.name, id = &resp.id[..12], "sandbox created");
 
@@ -652,26 +713,55 @@ impl DockerClient {
     }
 
     pub async fn destroy(&self, target: &str) -> Result<()> {
-        let sandbox = self.find(target).await?;
+        if target.is_empty() {
+            bail!("sandbox target must not be empty");
+        }
+        let Some(sandbox) = self.lookup(target).await? else {
+            // A label miss may be a retry or an unrelated container. Never mutate by name.
+            return self.verify_absent(target).await;
+        };
 
-        self.client
+        let stop = self
+            .client
             .stop_container(&sandbox.container_id, Some(StopContainerOptions { t: 10 }))
-            .await
-            .context("failed to stop container")?;
+            .await;
+        if let Err(cleanup) = self.remove_verified(&sandbox.container_id).await {
+            if let Err(stop) = stop {
+                bail!("failed to stop container: {stop}; {cleanup:#}");
+            }
+            return Err(cleanup);
+        }
 
-        self.client
+        tracing::info!(name = sandbox.name, "sandbox destroyed");
+        Ok(())
+    }
+
+    async fn remove_verified(&self, id: &str) -> Result<()> {
+        let removal = self
+            .client
             .remove_container(
-                &sandbox.container_id,
+                id,
                 Some(RemoveContainerOptions {
                     force: true,
                     ..Default::default()
                 }),
             )
-            .await
-            .context("failed to remove container")?;
+            .await;
+        let absence = self.verify_absent(id).await;
+        if let (Err(remove), Err(inspect)) = (removal, &absence) {
+            bail!("failed to remove container '{id}': {remove}; {inspect:#}");
+        }
+        absence
+    }
 
-        tracing::info!(name = sandbox.name, "sandbox destroyed");
-        Ok(())
+    async fn verify_absent(&self, target: &str) -> Result<()> {
+        match self.client.inspect_container(target, None).await {
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(()),
+            Err(err) => Err(err).with_context(|| format!("failed to inspect container '{target}'")),
+            Ok(_) => bail!("container '{target}' still exists"),
+        }
     }
 
     pub async fn list(&self) -> Result<Vec<Sandbox>> {
@@ -723,59 +813,108 @@ impl DockerClient {
         Ok(sandboxes)
     }
 
-    pub async fn find(&self, target: &str) -> Result<Sandbox> {
-        let sandboxes = self.list().await?;
-        sandboxes
+    async fn lookup(&self, target: &str) -> Result<Option<Sandbox>> {
+        Ok(self
+            .list()
+            .await?
             .into_iter()
-            .find(|s| s.name == target || s.container_id.starts_with(target))
+            .find(|s| s.name == target || s.container_id.starts_with(target)))
+    }
+
+    pub async fn find(&self, target: &str) -> Result<Sandbox> {
+        self.lookup(target)
+            .await?
             .ok_or_else(|| anyhow::anyhow!("sandbox '{}' not found", target))
     }
 
     pub async fn exec(&self, target: &str, command: &[String]) -> Result<ExecOutput> {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let code = self
+            .exec_into(target, command, &mut stdout, &mut stderr)
+            .await?;
+        let text = |bytes| {
+            String::from_utf8(bytes)
+                .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+        };
+        Ok(ExecOutput {
+            exit_code: i64::from(code),
+            stdout: text(stdout),
+            stderr: text(stderr),
+        })
+    }
+
+    pub async fn exec_into(
+        &self,
+        target: &str,
+        command: &[String],
+        stdout: &mut impl Write,
+        stderr: &mut impl Write,
+    ) -> Result<u8> {
+        self.exec_with_options(target, command, &ExecOptions::default(), stdout, stderr).await
+    }
+
+    pub async fn exec_with_options(
+        &self,
+        target: &str,
+        command: &[String],
+        options: &ExecOptions,
+        stdout: &mut impl Write,
+        stderr: &mut impl Write,
+    ) -> Result<u8> {
         let sandbox = self.find(target).await?;
-        let cmd: Vec<&str> = command.iter().map(|s| s.as_str()).collect();
 
         let exec = self
             .client
             .create_exec(
                 &sandbox.container_id,
-                CreateExecOptions {
-                    cmd: Some(cmd),
-                    attach_stdout: Some(true),
-                    attach_stderr: Some(true),
-                    env: Some(vec!["DISPLAY=:99"]),
-                    ..Default::default()
-                },
+                create_exec_options(command, options),
             )
-            .await?;
+            .await
+            .with_context(|| format!("create exec in container {}", sandbox.container_id))?;
 
-        let mut stdout = String::new();
-        let mut stderr = String::new();
-
-        if let StartExecResults::Attached { mut output, .. } =
-            self.client.start_exec(&exec.id, None).await?
-        {
-            while let Some(Ok(msg)) = output.next().await {
-                match msg {
-                    bollard::container::LogOutput::StdOut { message } => {
-                        stdout.push_str(&String::from_utf8_lossy(&message));
-                    }
-                    bollard::container::LogOutput::StdErr { message } => {
-                        stderr.push_str(&String::from_utf8_lossy(&message));
-                    }
-                    _ => {}
+        let context = |stage: &str| {
+            format!(
+                "{stage} exec {} in container {}",
+                exec.id, sandbox.container_id
+            )
+        };
+        let started = self
+            .client
+            .start_exec(&exec.id, None)
+            .await
+            .with_context(|| context("start"))?;
+        let StartExecResults::Attached { output, input } = started else {
+            bail!("{}: unexpectedly detached", context("start"));
+        };
+        if options.interactive {
+            let pump = pump_exec_input(tokio::io::stdin(), input);
+            let drain = drain_exec(output, stdout, stderr);
+            tokio::pin!(pump, drain);
+            tokio::select! {
+                result = &mut pump => {
+                    result.with_context(|| context("write stdin"))?;
+                    drain.await.with_context(|| context("read"))?;
+                }
+                result = &mut drain => {
+                    result.with_context(|| context("read"))?;
                 }
             }
+        } else {
+            drain_exec(output, stdout, stderr)
+                .await
+                .with_context(|| context("read"))?;
         }
 
-        let inspect = self.client.inspect_exec(&exec.id).await?;
-        let exit_code = inspect.exit_code.unwrap_or(-1);
-
-        Ok(ExecOutput {
-            exit_code,
-            stdout,
-            stderr,
-        })
+        let inspect = self
+            .client
+            .inspect_exec(&exec.id)
+            .await
+            .with_context(|| context("inspect"))?;
+        let status = inspect
+            .exit_code
+            .with_context(|| format!("{}: missing exit status", context("inspect")))?;
+        u8::try_from(status)
+            .with_context(|| format!("{}: invalid exit status {status}", context("inspect")))
     }
 
     pub async fn screenshot(&self, target: &str, display: &str) -> Result<Vec<u8>> {
@@ -966,31 +1105,41 @@ impl DockerClient {
     }
 
     pub async fn wait_healthy(&self, target: &str, timeout: Duration) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if tokio::time::Instant::now() > deadline {
-                bail!("timeout waiting for sandbox '{}' to become healthy", target);
-            }
+        use bollard::errors::Error::DockerResponseServerError;
+        use tokio::time::{Instant, sleep_until, timeout_at};
 
-            let out = self
-                .exec(
-                    target,
-                    &[
-                        "curl".into(),
-                        "-sf".into(),
-                        "http://localhost:8400/health".into(),
-                    ],
-                )
-                .await;
-
-            if let Ok(result) = out
-                && result.exit_code == 0
-            {
-                return Ok(());
-            }
-
-            tokio::time::sleep(Duration::from_millis(500)).await;
+        let deadline = Instant::now() + timeout;
+        let command = [
+            "curl".into(),
+            "-sf".into(),
+            "http://localhost:8400/health".into(),
+        ];
+        let mut probes = 0;
+        let mut last = String::from("not probed");
+        while Instant::now() < deadline {
+            probes += 1;
+            // Report only numeric statuses, never daemon messages or probe output.
+            last = match timeout_at(deadline, self.exec(target, &command)).await {
+                Ok(Ok(result)) if result.exit_code == 0 => return Ok(()),
+                Ok(Ok(result)) => format!("curl exit {}", result.exit_code),
+                Ok(Err(err)) => match err.downcast_ref::<bollard::errors::Error>() {
+                    Some(DockerResponseServerError {
+                        status_code: 404, ..
+                    }) => bail!(
+                        "sandbox '{target}' not found after {probes} probe(s); last status: Docker 404"
+                    ),
+                    Some(DockerResponseServerError { status_code, .. }) => {
+                        format!("Docker {status_code}")
+                    }
+                    _ => "exec failed".into(),
+                },
+                Err(_) => "probe timed out".into(),
+            };
+            sleep_until(deadline.min(Instant::now() + Duration::from_millis(500))).await;
         }
+        bail!(
+            "timeout waiting for sandbox '{target}' to become healthy after {probes} probe(s); last status: {last}"
+        )
     }
 }
 
@@ -1167,7 +1316,7 @@ try:
         # Probe connecting over CDP to an existing headed browser session (e.g. from browse)
         for attempt in range(3):
             try:
-                browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}", timeout=500)
+                browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}", timeout=3000)
                 if browser.contexts:
                     ctx = browser.contexts[0]
                 else:
@@ -1175,6 +1324,14 @@ try:
                 if ctx.pages:
                     matching = [pg for pg in ctx.pages if url and (url in pg.url or pg.url in url)]
                     page = matching[-1] if matching else ctx.pages[-1]
+                    # Prune extra about:blank pages to prevent resource bloat
+                    if len(ctx.pages) > 5:
+                        for pg in ctx.pages[:-1]:
+                            if pg != page and (pg.url == "about:blank" or not pg.url):
+                                try:
+                                    pg.close()
+                                except Exception:
+                                    pass
                 else:
                     page = ctx.new_page()
                 owner = browser
@@ -1183,7 +1340,7 @@ try:
             except Exception:
                 if attempt < 2:
                     import time
-                    time.sleep(0.15)
+                    time.sleep(0.3)
 
         if not connected_cdp:
             if user_data_dir:
@@ -1531,6 +1688,295 @@ print(json.dumps(result))
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise Bollard's typed errors without touching the host Docker daemon.
+    async fn with_docker(
+        steps: Vec<(&'static str, u16, &'static str)>,
+        test: impl AsyncFnOnce(DockerClient),
+    ) {
+        use axum::http::{Method, Response, Uri};
+        use std::sync::{Arc, Mutex};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pending = Arc::new(Mutex::new(steps.into_iter()));
+        let requests = pending.clone();
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+            let mut steps = requests.lock().unwrap();
+            let (expected, status, body) = steps.next().expect("unexpected Docker request");
+            assert_eq!(format!("{method} {}", uri.path()), expected);
+            if uri.path() == "/containers/json" {
+                assert!(uri.query().unwrap().contains("reach.sandbox"));
+            }
+            let mut response = Response::builder().status(status);
+            if status == 101 {
+                response = response
+                    .header("connection", "upgrade")
+                    .header("upgrade", "tcp");
+            }
+            async move { response.body(axum::body::Body::from(body)).unwrap() }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        test(DockerClient::new(Some(&format!("http://{addr}"))).unwrap()).await;
+        server.abort();
+        assert_eq!(pending.lock().unwrap().next(), None);
+    }
+
+    const LIST: (&str, u16, &str) = (
+        "GET /containers/json",
+        200,
+        r#"[{"Id":"abcdef123456","Labels":{"reach.sandbox":"true","reach.name":"demo"}}]"#,
+    );
+    const STOP: &str = "POST /containers/abcdef123456/stop";
+    const REMOVE: &str = "DELETE /containers/abcdef123456";
+    const INSPECT: &str = "GET /containers/abcdef123456/json";
+    const EXEC: &str = "POST /containers/abcdef123456/exec";
+    const GONE: (&str, u16, &str) = (INSPECT, 404, r#"{"message":"gone"}"#);
+
+    #[test]
+    fn exec_options_preserve_display_and_propagate_settings() {
+        let command = vec!["env".to_string()];
+        let opts = ExecOptions {
+            interactive: true,
+            env: vec!["A=b".into()],
+            workdir: Some("/workspace".into()),
+            user: Some("1000".into()),
+        };
+        let result = create_exec_options(&command, &opts);
+        assert_eq!(result.env.unwrap(), vec!["DISPLAY=:99", "A=b"]);
+        assert_eq!(result.attach_stdin, Some(true));
+        assert_eq!(result.working_dir, Some("/workspace"));
+        assert_eq!(result.user, Some("1000"));
+        let opts = ExecOptions { env: vec!["DISPLAY=:7".into()], ..Default::default() };
+        assert_eq!(create_exec_options(&command, &opts).env.unwrap(), vec!["DISPLAY=:7"]);
+    }
+
+    #[tokio::test]
+    async fn exec_input_closes_write_side_after_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut source, reader) = tokio::io::duplex(64);
+        let (writer, mut target) = tokio::io::duplex(64);
+        let pump = tokio::spawn(pump_exec_input(reader, writer));
+        source.write_all(b"hello").await.unwrap();
+        source.shutdown().await.unwrap();
+        let mut result = Vec::new();
+        target.read_to_end(&mut result).await.unwrap();
+        assert_eq!(result, b"hello");
+        pump.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn exec_drains_binary_streams() {
+        use bollard::container::LogOutput::{StdErr, StdOut};
+        let frames = futures::stream::iter([
+            Ok(StdOut {
+                message: vec![0, 255].into(),
+            }),
+            Ok(StdErr {
+                message: vec![254, 0].into(),
+            }),
+            Ok(StdOut {
+                message: vec![42].into(),
+            }),
+        ]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        drain_exec(frames, &mut out, &mut err).await.unwrap();
+        assert_eq!(out, [0, 255, 42]);
+        assert_eq!(err, [254, 0]);
+    }
+
+    #[tokio::test]
+    async fn exec_status_and_error_ids() {
+        let create = (EXEC, 201, r#"{"Id":"job42"}"#);
+        let start = ("POST /exec/job42/start", 101, "");
+        let inspect = "GET /exec/job42/json";
+        let failed = r#"{"message":"failed"}"#;
+        for (steps, stage) in [
+            (vec![LIST, (EXEC, 500, failed)], "create"),
+            (vec![LIST, create, (start.0, 500, failed)], "start"),
+            (vec![LIST, create, start, (inspect, 500, failed)], "inspect"),
+        ] {
+            with_docker(steps, async |docker| {
+                let msg = docker.exec("demo", &[]).await.unwrap_err().to_string();
+                assert!(msg.contains(stage) && msg.contains("abcdef123456"));
+                assert_eq!(msg.contains("job42"), stage != "create");
+            })
+            .await;
+        }
+        for body in [
+            "{}",
+            r#"{"ExitCode":-1}"#,
+            r#"{"ExitCode":256}"#,
+            r#"{"ExitCode":255}"#,
+        ] {
+            with_docker(
+                vec![LIST, create, start, (inspect, 200, body)],
+                async |docker| {
+                    let result = docker.exec("demo", &[]).await;
+                    if body == r#"{"ExitCode":255}"# {
+                        assert_eq!(result.unwrap().exit_code, 255);
+                    } else {
+                        assert!(result.unwrap_err().to_string().contains("exit status"));
+                    }
+                },
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn repeat_destroy_verifies_absence_without_removing_by_name() {
+        with_docker(
+            vec![
+                LIST,
+                (STOP, 204, ""),
+                (REMOVE, 204, ""),
+                GONE,
+                ("GET /containers/json", 200, "[]"),
+                ("GET /containers/demo/json", 404, r#"{"message":"gone"}"#),
+            ],
+            async |docker| {
+                docker.destroy("demo").await.unwrap();
+                docker.destroy("demo").await.unwrap();
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn destroy_removes_despite_failed_stop() {
+        with_docker(
+            vec![
+                LIST,
+                (STOP, 500, r#"{"message":"stop failed"}"#),
+                (REMOVE, 204, ""),
+                GONE,
+            ],
+            async |docker| docker.destroy("abcdef").await.unwrap(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn destroy_rejects_residual_container_even_after_successful_delete() {
+        with_docker(
+            vec![
+                LIST,
+                (STOP, 204, ""),
+                (REMOVE, 204, ""),
+                (INSPECT, 200, r#"{"Id":"abcdef123456"}"#),
+            ],
+            async |docker| {
+                let err = docker.destroy("demo").await.unwrap_err();
+                assert!(err.to_string().contains("still exists"));
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn destroy_preserves_failures_when_daemon_is_lost() {
+        with_docker(
+            vec![
+                LIST,
+                (STOP, 500, r#"{"message":"stop refused"}"#),
+                (REMOVE, 409, r#"{"message":"removal conflict"}"#),
+                (INSPECT, 503, r#"{"message":"daemon offline"}"#),
+            ],
+            async |docker| {
+                let err = format!("{:#}", docker.destroy("demo").await.unwrap_err());
+                assert!(err.contains("stop refused"));
+                assert!(err.contains("removal conflict"));
+                assert!(err.contains("daemon offline"));
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn failed_start_reports_failed_rollback_of_created_id() {
+        with_docker(
+            vec![
+                (
+                    "POST /containers/create",
+                    201,
+                    r#"{"Id":"abcdef123456","Warnings":[]}"#,
+                ),
+                (
+                    "POST /containers/abcdef123456/start",
+                    500,
+                    r#"{"message":"start refused"}"#,
+                ),
+                (REMOVE, 409, r#"{"message":"rollback refused"}"#),
+                (INSPECT, 200, r#"{"Id":"abcdef123456"}"#),
+            ],
+            async |docker| {
+                let err = docker.create(SandboxConfig::default()).await.unwrap_err();
+                let message = format!("{err:#}");
+                assert!(message.contains("start refused"));
+                assert!(message.contains("rollback refused"));
+                assert!(message.contains("abcdef123456"));
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn health_stops_on_typed_404_without_exposing_response() {
+        with_docker(
+            vec![LIST, (EXEC, 404, r#"{"message":"secret"}"#)],
+            async |docker| {
+                let err = docker
+                    .wait_healthy("demo", Duration::from_secs(2))
+                    .await
+                    .unwrap_err();
+                let message = format!("{err:#}");
+                assert!(message.contains("1 probe"));
+                assert!(message.contains("404"));
+                assert!(!message.contains("secret"));
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn health_timeout_retains_sandbox_and_only_reports_safe_status() {
+        with_docker(
+            vec![LIST, (EXEC, 503, r#"{"message":"secret"}"#)],
+            async |docker| {
+                let err = docker
+                    .wait_healthy("demo", Duration::from_millis(250))
+                    .await
+                    .unwrap_err();
+                let message = format!("{err:#}");
+                assert!(message.contains("1 probe"));
+                assert!(message.contains("503"));
+                assert!(!message.contains("secret"));
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn health_recovers_after_transient_error_mentioning_404() {
+        with_docker(
+            vec![
+                LIST,
+                (EXEC, 500, r#"{"message":"404 transient"}"#),
+                LIST,
+                (EXEC, 201, r#"{"Id":"probe"}"#),
+                ("POST /exec/probe/start", 101, ""),
+                ("GET /exec/probe/json", 200, r#"{"ExitCode":0}"#),
+            ],
+            async |docker| {
+                docker
+                    .wait_healthy("demo", Duration::from_secs(3))
+                    .await
+                    .unwrap()
+            },
+        )
+        .await;
+    }
 
     #[test]
     fn shell_single_quote_handles_quotes() {
