@@ -301,6 +301,8 @@ def test_cli_set_get_totp_list_delete(tmp_path: Path, capsys: pytest.CaptureFixt
     assert data["username"] == "alice"
     assert data["password"] == "[REDACTED]"
     assert data["_revealed"] is False
+    assert data["totp_secret"] == "[REDACTED]"
+    assert "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" not in captured.out
 
     # CLI get with --reveal
     ret = main(["--vault-path", vault_file, "get", "example.com", "--reveal"])
@@ -309,6 +311,7 @@ def test_cli_set_get_totp_list_delete(tmp_path: Path, capsys: pytest.CaptureFixt
     data_revealed = json.loads(captured.out)
     assert data_revealed["password"] == "alice123!"
     assert data_revealed["_revealed"] is True
+    assert data_revealed["totp_secret"] == "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
 
     # CLI totp
     ret = main(["--vault-path", vault_file, "totp", "example.com"])

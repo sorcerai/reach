@@ -236,12 +236,25 @@ if cookies:
         pass
 "#;
 
+/// Only web URLs, plus the literal `about:blank` that `browse` defaults to.
+fn is_browsable_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    url == "about:blank" || lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+const BROWSE_URL_DENIED: &str = "browse URL must start with http:// or https://";
+
+/// Builds the Chrome launch command. A URL that is not http(s) yields a command
+/// that only fails, so no caller can launch Chrome with it.
 pub fn browse_command_full(
     url: &str,
     profile_dir: &str,
     hydrated_json: Option<&str>,
     cdp_port: Option<u16>,
 ) -> String {
+    if !is_browsable_url(url) {
+        return format!("echo '{BROWSE_URL_DENIED}' >&2; exit 2");
+    }
     let quoted_profile = crate::docker::shell_single_quote(profile_dir);
     let quoted_hydrated = crate::docker::shell_single_quote(hydrated_json.unwrap_or(""));
     let quoted_script = crate::docker::shell_single_quote(BROWSE_HYDRATE_SCRIPT);
@@ -258,7 +271,7 @@ pub fn browse_command_full(
          REACH_PROFILE_DIR={quoted_profile} REACH_HYDRATED_JSON={quoted_hydrated} \
          python3 -c {quoted_script} 2>/dev/null || true; \
          reach-chrome --no-sandbox --disable-gpu --no-first-run {cdp_flag}\
-         --user-data-dir={quoted_profile} {quoted_url} >/dev/null 2>&1 &"
+         --user-data-dir={quoted_profile} -- {quoted_url} >/dev/null 2>&1 &"
     )
 }
 
@@ -647,6 +660,9 @@ pub async fn dispatch(
                 .get("url")
                 .and_then(|v| v.as_str())
                 .unwrap_or("about:blank");
+            if !is_browsable_url(url) {
+                return ToolResponse::error(BROWSE_URL_DENIED);
+            }
             let snapshot = args
                 .get("snapshot")
                 .and_then(|v| v.as_bool())
@@ -1094,6 +1110,26 @@ mod tests {
         );
         assert!(cmd.contains("%27c%27"));
         assert!(cmd.ends_with(" &"));
+    }
+
+    #[test]
+    fn browse_command_refuses_flag_like_and_non_web_urls() {
+        for url in [
+            "--renderer-cmd-prefix=touch /tmp/pwned",
+            "-incognito",
+            " https://example.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "",
+        ] {
+            let cmd = browse_command_full(url, "/tmp/p", None, Some(9222));
+            assert!(!cmd.contains("reach-chrome"), "launched Chrome for {url:?}");
+            assert!(cmd.ends_with("exit 2"));
+        }
+        for url in ["http://example.com", "HTTPS://example.com", "about:blank"] {
+            let cmd = browse_command_full(url, "/tmp/p", None, Some(9222));
+            assert!(cmd.contains(&format!(" -- '{url}' ")), "{cmd}");
+        }
     }
 
     #[test]

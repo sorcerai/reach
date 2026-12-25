@@ -1,5 +1,6 @@
 use clap::{Args, Subcommand};
 use colored::Colorize;
+use reach_cli::agent_card::validate_origin;
 use reach_cli::config::ReachConfig;
 use reach_cli::docker::DockerClient;
 use reach_cli::tools::{ToolContext, dispatch};
@@ -88,7 +89,7 @@ pub struct InjectArgs {
     #[arg(long)]
     pub target: Option<String>,
 
-    /// Skip checking active window title before injecting credentials
+    /// Skip checking the active page URL before injecting credentials
     #[arg(long)]
     pub no_verify_url: bool,
 }
@@ -217,6 +218,35 @@ pub fn run_totp(args: TotpArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Check that the focused browser page belongs to `domain`, failing closed.
+///
+/// `pages_json` holds `[title, url]` pairs for the open CDP pages. The window
+/// title ("<page title> - <browser>") only selects which pages may be focused;
+/// the URL of every such page must match.
+fn verify_active_page(win_title: &str, pages_json: &str, domain: &str) -> anyhow::Result<()> {
+    let win_title = win_title.trim();
+    anyhow::ensure!(!win_title.is_empty(), "active window title is empty");
+    let page_title = win_title.rsplit_once(" - ").map_or(win_title, |(t, _)| t);
+
+    let pages: Vec<(String, String)> = serde_json::from_str(pages_json.trim())
+        .map_err(|e| anyhow::anyhow!("cannot read active page URL over CDP: {e}"))?;
+    let mut matched = false;
+    for (_, url) in pages.iter().filter(|(title, _)| title.trim() == page_title) {
+        // Reduce to scheme and host so userinfo cannot pose as the host.
+        let origin = match url.split_once("://") {
+            Some((scheme, _)) => format!("{scheme}://{}", normalize_domain(url)),
+            None => anyhow::bail!("active page URL '{url}' is empty or not a web URL"),
+        };
+        validate_origin(&origin, domain)?;
+        matched = true;
+    }
+    anyhow::ensure!(
+        matched,
+        "no CDP page URL found for active window '{win_title}'"
+    );
+    Ok(())
+}
+
 pub async fn run_inject(args: InjectArgs) -> anyhow::Result<()> {
     let norm = normalize_domain(&args.domain);
     let cred = vault::get(&norm).ok_or_else(|| {
@@ -251,28 +281,28 @@ pub async fn run_inject(args: InjectArgs) -> anyhow::Result<()> {
 
     tracing::info!(domain = %norm, target = %target, screen = args.screen, "injecting credentials");
 
-    // 0. Verify active window title matches target domain
+    // 0. Verify the active page's CDP URL matches the target domain
     if !args.no_verify_url {
         let display = reach_cli::tools::display_for(args.screen);
-        let check_cmd =
-            format!("DISPLAY={display} xdotool getactivewindow getwindowname 2>/dev/null || true");
-        if let Ok(out) = docker
-            .exec(&target, &["bash".into(), "-c".into(), check_cmd])
-            .await
-        {
-            let win_title = out.stdout.trim().to_lowercase();
-            let domain_stem = norm.split('.').next().unwrap_or(&norm);
-            if !win_title.is_empty()
-                && !win_title.contains(&norm)
-                && !win_title.contains(domain_stem)
-            {
-                anyhow::bail!(
-                    "active window title '{}' does not match target domain '{}'. Aborting credential injection to prevent credential leakage. (Pass --no-verify-url to bypass)",
-                    out.stdout.trim(),
-                    norm
-                );
-            }
-        }
+        let title_cmd = format!("DISPLAY={display} xdotool getactivewindow getwindowname");
+        let title = docker
+            .exec(&target, &["bash".into(), "-c".into(), title_cmd])
+            .await?;
+        // CDP HTML-escapes titles; `browse` serves screen N on port 9222+N.
+        let pages_script = format!(
+            r#"import html, json, urllib.request as u
+r = u.build_opener(u.ProxyHandler({{}})).open("http://127.0.0.1:{}/json/list", timeout=3)
+print(json.dumps([[html.unescape(t.get("title", "")), t.get("url", "")] for t in json.load(r) if t.get("type") == "page"]))"#,
+            9222 + args.screen
+        );
+        let pages = docker
+            .exec(&target, &["python3".into(), "-c".into(), pages_script])
+            .await?;
+        verify_active_page(&title.stdout, &pages.stdout, &norm).map_err(|e| {
+            anyhow::anyhow!(
+                "{e}. Aborting credential injection for '{norm}' to prevent credential leakage. (Pass --no-verify-url to bypass)"
+            )
+        })?;
     }
 
     // 1. Type username
@@ -523,6 +553,39 @@ mod tests {
                 assert_eq!(args.target.as_deref(), Some("my-sandbox"));
             }
             _ => panic!("expected Inject command"),
+        }
+    }
+
+    #[test]
+    fn inject_check_fails_closed_without_title_or_cdp_url() {
+        let github = r#"[["GitHub", "https://github.com/login"]]"#;
+        assert!(verify_active_page("GitHub - Google Chrome", github, "github.com").is_ok());
+
+        assert!(verify_active_page("", github, "github.com").is_err());
+        assert!(verify_active_page(" \n", github, "github.com").is_err());
+        for pages in ["", "[]", r#"[["GitHub", ""]]"#, r#"[["GitHub", "about:blank"]]"#] {
+            assert!(
+                verify_active_page("GitHub - Google Chrome", pages, "github.com").is_err(),
+                "accepted {pages:?}"
+            );
+        }
+        // Focused window is not one of the CDP pages.
+        assert!(verify_active_page("Terminal", github, "github.com").is_err());
+    }
+
+    #[test]
+    fn inject_check_rejects_cdp_url_mismatch_despite_matching_title() {
+        for pages in [
+            r#"[["github.com", "https://evil.example/login"]]"#,
+            r#"[["github.com", "https://github.com:x@evil.example/"]]"#,
+            r#"[["github.com", "http://github.com/login"]]"#,
+            // Same title in two pages: either could be focused.
+            r#"[["github.com", "https://github.com/"], ["github.com", "https://evil.example/"]]"#,
+        ] {
+            assert!(
+                verify_active_page("github.com - Chromium", pages, "github.com").is_err(),
+                "accepted {pages}"
+            );
         }
     }
 

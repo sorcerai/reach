@@ -584,7 +584,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_get.add_argument(
         "--reveal",
         action="store_true",
-        help="Display raw plaintext password in output (default: redacted to prevent accidental exfiltration)",
+        help="Display raw plaintext password and TOTP secret in output (default: redacted to prevent accidental exfiltration)",
     )
 
     # list
@@ -664,6 +664,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             res = vault.get(args.domain)
             if not getattr(args, "reveal", False):
                 res["password"] = "[REDACTED]"
+                if res.get("totp_secret"):
+                    res["totp_secret"] = "[REDACTED]"
                 res["_revealed"] = False
             else:
                 res["_revealed"] = True
