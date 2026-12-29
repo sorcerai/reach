@@ -73,10 +73,12 @@ case "$sub" in
     ps) if [[ "$*" == *q* ]]; then for c in "$S/containers"/*; do [ -f "$c" ] && head -n1 "$c"; done
         else for c in "$S/containers"/*; do [ -f "$c" ] && basename "$c"; done; fi; exit 0 ;;
     image) ref="${@: -1}"; [ -f "$S/tags/$ref" ] && cat "$S/tags/$ref" || fail "No such image: $ref" ;;
-    inspect) f="$S/containers/${@: -1}"; [ -f "$f" ] || fail "No such object: ${@: -1}"; fields "$f"
+    inspect) t="${@: -1}"; f="$S/containers/$t"
+        if [ ! -f "$f" ]; then for c in "$S/containers"/*; do [ -f "$c" ] && [[ "$(head -n1 "$c")" == "$t"* ]] && f="$c" && break; done; fi
+        [ -f "$f" ] || fail "No such object: $t"; fields "$f"
         case "$2" in
             '{{.Id}}') echo "$id" ;;
-            '{{.Name}}') echo "/${@: -1}" ;;
+            '{{.Name}}') echo "/$(basename "$f")" ;;
             *'reach.sandbox.invocation'*) [ -n "$i" ] && printf '"%s"\n' "$i" || echo '""' ;;
             *'reach.sandbox'*) [ -n "$l" ] && printf '"%s"\n' "$l" || echo '""' ;;
             *) fail "unsupported template: $2" ;;

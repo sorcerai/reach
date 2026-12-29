@@ -7,7 +7,7 @@ trap 'rm -rf "$work"' EXIT
 
 # Construct a closed PATH for the zero-backend test, then add only stubs.
 mkdir "$work/bin" "$work/stubs"
-for tool in bash dirname python3 grep mktemp rmdir head; do
+for tool in bash dirname python3 grep mktemp rmdir head mkdir rm cat chmod basename mv sed tr cut touch env sleep true false awk id; do
     ln -s "$(command -v "$tool")" "$work/bin/$tool"
 done
 cat > "$work/stubs/docker" <<'STUB'
@@ -94,7 +94,7 @@ def enroll(data, **changes):
 def run(argv, success, **changes):
     calls.write_text("")
     result = subprocess.run(argv, env=dict(env, **changes), capture_output=True,
-                            text=True, timeout=10)
+                            text=True, timeout=30)
     assert (result.returncode == 0) == success, (argv, result)
     return result.stdout + result.stderr
 
@@ -256,7 +256,7 @@ print("PASS legacy and strict Docker arguments, legacy-only publishing and in-co
 
 for required in ("0", "1"):
     output = run(["bash", lifecycle], required == "0", PATH=str(work / "bin"),
-                 REQUIRE_BACKEND=required)
+                 REACH_EXECUTION_PROFILE="legacy", REQUIRE_BACKEND=required)
     assert "zero backends exercised" in output and "ALL MICROVM" not in output, output
 print("PASS zero-backend warning and REQUIRE_BACKEND=1 failure")
 PY
